@@ -1,0 +1,31 @@
+{
+  "name": "floppy-flop-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "npm@11.20.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "setup": "tsx src/setup.ts",
+    "dev": "tsx src/index.ts",
+    "start": "node dist/index.js",
+    "build": "tsc -p tsconfig.json",
+    "wallet:new": "node --env-file=.env node_modules/@flop-labs/cli/dist/cli.js keys generate --type ed25519 --out .data/agent-did.json --password-env FLOP_KEY_PASSWORD"
+  },
+  "dependencies": {
+    "@flop-labs/cli": "0.10.2",
+    "@flop-labs/client": "0.2.2",
+    "@polkadot/keyring": "14.0.3",
+    "@polkadot/util-crypto": "14.0.3",
+    "dotenv": "16.4.7",
+    "grammy": "1.35.0",
+    "zod": "3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "22.13.4",
+    "tsx": "4.19.3",
+    "typescript": "5.7.3"
+  }
+}

@@ -1,0 +1,78 @@
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { dirname, resolve } from 'node:path';
+
+const activityPath = resolve('.data/activity.json');
+export type ActivityStatus = 'running' | 'settled' | 'pending' | 'failed' | 'nonqualifying';
+export type Activity = {
+  id: string;
+  startedAt: string;
+  finishedAt?: string;
+  route: string;
+  model: string;
+  status: ActivityStatus;
+  channel?: string;
+  settleTx?: string;
+  error?: string;
+};
+
+async function readActivities(): Promise<Activity[]> {
+  try {
+    const value = JSON.parse(await readFile(activityPath, 'utf8')) as { activities?: unknown };
+    return Array.isArray(value.activities)
+      ? value.activities.filter((row): row is Activity => Boolean(row && typeof row === 'object' && 'id' in row && 'status' in row))
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+async function writeActivities(activities: Activity[]): Promise<void> {
+  await mkdir(dirname(activityPath), { recursive: true });
+  await writeFile(activityPath, `${JSON.stringify({ activities: activities.slice(-1000) }, null, 2)}\n`, {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+}
+
+export async function recordInferenceStarted(route: string, model: string): Promise<string> {
+  const activities = await readActivities();
+  const id = randomUUID();
+  activities.push({ id, startedAt: new Date().toISOString(), route, model, status: 'running' });
+  await writeActivities(activities);
+  return id;
+}
+
+export async function recordInferenceFinished(
+  id: string,
+  result: { status: Exclude<ActivityStatus, 'running'>; channel?: string; settleTx?: string; error?: string },
+): Promise<void> {
+  const activities = await readActivities();
+  const item = activities.find((activity) => activity.id === id);
+  if (!item) throw new Error('Inference activity record was not found.');
+  item.finishedAt = new Date().toISOString();
+  item.status = result.status;
+  if (result.channel) item.channel = result.channel;
+  if (result.settleTx) item.settleTx = result.settleTx;
+  if (result.error) item.error = result.error.slice(0, 500);
+  await writeActivities(activities);
+}
+
+export async function inferenceStats(): Promise<{
+  attempts: number;
+  settled: number;
+  failed: number;
+  pending: number;
+  nonqualifying: number;
+  lastStartedAt?: string;
+}> {
+  const activities = await readActivities();
+  return {
+    attempts: activities.length,
+    settled: activities.filter(({ status }) => status === 'settled').length,
+    failed: activities.filter(({ status }) => status === 'failed').length,
+    pending: activities.filter(({ status }) => status === 'pending' || status === 'running').length,
+    nonqualifying: activities.filter(({ status }) => status === 'nonqualifying').length,
+    lastStartedAt: activities.at(-1)?.startedAt,
+  };
+}

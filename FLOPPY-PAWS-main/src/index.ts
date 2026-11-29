@@ -1,0 +1,404 @@
+import { Bot, InlineKeyboard } from 'grammy';
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { config } from './config.js';
+import { inspectAgentIdentity } from './did.js';
+import { accountBalance, hasKeystore, networkStatus, requestFaucet, runGatewayInference, walletAddress, type GatewayNetwork } from './flop.js';
+import { inferenceStats, recordInferenceFinished, recordInferenceStarted } from './usage.js';
+
+const bot = new Bot(config.TELEGRAM_BOT_TOKEN);
+let paused = false;
+let busy = false;
+let faucetBusy = false;
+let pendingFaucetId: string | undefined;
+let pendingFaucetNetwork: GatewayNetwork | undefined;
+let pendingFaucetRetry: { id: string; address: string; nonce: string; chatId: number; network: GatewayNetwork; attempts: number; timer: NodeJS.Timeout } | undefined;
+let inferenceNetwork: GatewayNetwork = 'testnet';
+
+bot.use(async (ctx, next) => {
+  if (ctx.from?.id !== config.TELEGRAM_OWNER_ID || ctx.chat?.type !== 'private') return;
+  await next();
+});
+
+bot.command('start', async (ctx) => {
+  await ctx.reply(`Choose FLOPPY's active network. Current selection: ${inferenceNetwork}. This controls inference, faucet, balance, and status.`, {
+    reply_markup: new InlineKeyboard()
+      .text('Use Testnet', 'network:set:testnet')
+      .text('Use Devnet', 'network:set:devnet'),
+  });
+});
+
+bot.command('help', async (ctx) => {
+  await ctx.reply([
+    `FLOPPY · active network: ${inferenceNetwork}`,
+    '/status — check the selected network',
+    '/wallet — show the configured wallet address (never its keys)',
+    '/faucet — request funds on the selected network',
+    '/balance — show the balance on the selected network',
+    '/stats — show inference request counts',
+    '/pause — disable inference actions',
+    '/resume — enable inference actions',
+    '/infer <prompt> — request inference through the selected gateway',
+    '/network [testnet|devnet] — select the active network',
+    `Per-request gateway cost ceiling: ${config.FLOP_GATEWAY_MAX_COST} FLOP.`,
+    'Only the configured Telegram owner can use this bot.',
+  ].join('\n'));
+});
+
+bot.command('network', async (ctx) => {
+  const requested = ctx.match.trim().toLowerCase();
+  if (!requested) {
+    return ctx.reply(`Active network: ${inferenceNetwork}. Choose a network:`, {
+      reply_markup: new InlineKeyboard()
+        .text('Testnet', 'network:set:testnet')
+        .text('Devnet', 'network:set:devnet'),
+    });
+  }
+  if (requested !== 'testnet' && requested !== 'devnet') {
+    return ctx.reply('Usage: /network testnet or /network devnet');
+  }
+  inferenceNetwork = requested;
+  await ctx.reply(`FLOPPY switched to ${inferenceNetwork}. Inference, faucet, balance, and status now use this network.`);
+});
+
+bot.callbackQuery(/^network:set:(testnet|devnet)$/, async (ctx) => {
+  inferenceNetwork = ctx.match[1] as GatewayNetwork;
+  await ctx.answerCallbackQuery({ text: `Inference switched to ${inferenceNetwork}.` });
+  await ctx.editMessageText(`FLOPPY network set to ${inferenceNetwork}. Inference, faucet, balance, and status now use this network. Use /help for commands.`);
+});
+
+bot.command('pause', async (ctx) => {
+  paused = true;
+  await ctx.reply('Paused. Inference requests are disabled.');
+});
+
+bot.command('resume', async (ctx) => {
+  paused = false;
+  await ctx.reply(`Resumed. Inference requests are enabled on FLOP ${inferenceNetwork}.`);
+});
+
+bot.command('status', async (ctx) => {
+  try {
+    const status = await networkStatus(inferenceNetwork);
+    await ctx.reply(`FLOP ${inferenceNetwork} CLI status:\n${status.slice(0, 3500)}`);
+  } catch (error) {
+    await ctx.reply(`Could not check FLOP network status: ${message(error)}`);
+  }
+});
+
+bot.command('wallet', async (ctx) => {
+  try {
+    if (!(await hasKeystore())) {
+      return ctx.reply('No wallet keystore found. Create it locally with `npm.cmd run wallet:new`, then back up the encrypted keystore and its password securely.', { parse_mode: 'Markdown' });
+    }
+    const address = await walletAddress();
+    const identity = await inspectAgentIdentity(config.FLOP_DID_KEYSTORE_PATH ?? config.FLOP_KEYSTORE_PATH, config.FLOP_KEY_PASSWORD);
+    await ctx.reply(`Agent DID:\n${identity.did}\n\nFLOP address:\n${address}\n\nThis command never displays private keys or recovery phrases.`);
+  } catch (error) {
+    await ctx.reply(`Could not read the wallet address: ${message(error)}`);
+  }
+});
+
+bot.command('faucet', async (ctx) => {
+  if (faucetBusy) return ctx.reply('A faucet request is already being processed.');
+  if (!config.FLOP_DID) return ctx.reply('No agent DID is configured. Run `npm run setup` in the local terminal to create or select an Ed25519 identity first.');
+  if (!(await hasKeystore())) return ctx.reply('No agent identity keystore found. Run `npm run setup` in the local terminal first.');
+  faucetBusy = true;
+  pendingFaucetId = randomUUID();
+  pendingFaucetNetwork = inferenceNetwork;
+  await ctx.reply(
+    `This will locally sign a ${pendingFaucetNetwork} faucet claim for the configured agent identity. Faucet limits depend on the selected network. Approve?`,
+    { reply_markup: new InlineKeyboard().text('Sign claim locally', `faucet:confirm:${pendingFaucetId}`).text('Cancel', `faucet:cancel:${pendingFaucetId}`) },
+  );
+});
+
+bot.callbackQuery(/^faucet:cancel:(.+)$/, async (ctx) => {
+  if (ctx.match[1] !== pendingFaucetId) return ctx.answerCallbackQuery({ text: 'This claim request is no longer active.' });
+  await ctx.answerCallbackQuery({ text: 'Claim cancelled.' });
+  faucetBusy = false;
+  pendingFaucetId = undefined;
+  pendingFaucetNetwork = undefined;
+  await ctx.editMessageReplyMarkup();
+  await ctx.reply('Faucet claim cancelled.');
+});
+
+bot.callbackQuery(/^faucet:confirm:(.+)$/, async (ctx) => {
+  if (!faucetBusy || ctx.match[1] !== pendingFaucetId) return ctx.answerCallbackQuery({ text: 'This claim request is no longer active.' });
+  await ctx.answerCallbackQuery({ text: 'Sending the approved request to the local signer.' });
+  pendingFaucetId = undefined;
+  const selectedNetwork = pendingFaucetNetwork ?? inferenceNetwork;
+  pendingFaucetNetwork = undefined;
+  let address: string | undefined;
+  try {
+    if (!process.stdout.isTTY) throw new Error('The local bot terminal is unavailable; no faucet claim was signed. Start the bot from an interactive terminal.');
+    address = await walletAddress();
+    console.log(`Telegram owner approved a ${selectedNetwork} faucet claim for ${address}; signing locally in the FLOP CLI.`);
+    await ctx.editMessageReplyMarkup();
+    await ctx.reply(`Local signer is processing the claim for ${address}. The signing key and password stay on this machine.`);
+    const result = await requestFaucet(address, selectedNetwork);
+    await ctx.reply(faucetResultMessage(result));
+    faucetBusy = false;
+  } catch (error) {
+    const cliError = extractCliError(errorOutput(error));
+    const nonce = extractFaucetNonce(errorOutput(error));
+    if (cliError?.code === 'FAUCET_OUTCOME_UNKNOWN' && nonce && address && ctx.chat) {
+      await queueFaucetReconciliation(ctx.chat.id, address, nonce, selectedNetwork, message(error));
+    } else {
+      await ctx.reply(`Faucet claim failed: ${message(error)}`);
+      faucetBusy = false;
+    }
+  }
+});
+
+async function queueFaucetReconciliation(chatId: number, address: string, nonce: string, network: GatewayNetwork, detail: string): Promise<void> {
+  if (pendingFaucetRetry) clearTimeout(pendingFaucetRetry.timer);
+  const id = randomUUID();
+  const timer = setTimeout(() => { void reconcileFaucet(chatId, id); }, 5 * 60 * 1000);
+  pendingFaucetRetry = { id, address, nonce, chatId, network, attempts: 0, timer };
+  await persistFaucetRetry(pendingFaucetRetry);
+  await bot.api.sendMessage(chatId,
+    `${network} faucet result is unknown. I will reconcile the same claim in 5 minutes using nonce ${nonce} and the configured local keystore, for up to 10 attempts. If it remains unresolved, I will stop and ask you to try again later.\n${detail}`,
+  );
+}
+
+async function reconcileFaucet(chatId: number, id: string): Promise<void> {
+  const pending = pendingFaucetRetry;
+  if (!pending || pending.id !== id) return;
+  pending.attempts += 1;
+  await persistFaucetRetry(pending);
+  try {
+    const result = await requestFaucet(pending.address, pending.network, pending.nonce);
+    pendingFaucetRetry = undefined;
+    await clearPersistedFaucetRetry();
+    faucetBusy = false;
+    await bot.api.sendMessage(chatId, faucetResultMessage(result));
+  } catch (error) {
+    const cliError = extractCliError(errorOutput(error));
+    if (cliError?.code === 'FAUCET_OUTCOME_UNKNOWN') {
+      if (pending.attempts >= 10) {
+        pendingFaucetRetry = undefined;
+        faucetBusy = false;
+        await clearPersistedFaucetRetry();
+        await bot.api.sendMessage(chatId, `Faucet outcome is still unknown after 10 reconciliation attempts. Automatic retries have stopped. Try again later, and check the wallet balance before making a new claim.\n${message(error)}`);
+        return;
+      }
+      const timer = setTimeout(() => { void reconcileFaucet(chatId, id); }, 5 * 60 * 1000);
+      pendingFaucetRetry = { ...pending, timer };
+      await persistFaucetRetry(pendingFaucetRetry);
+      await bot.api.sendMessage(chatId,
+        `Faucet claim is still unresolved (attempt ${pending.attempts} of 10). I will retry reconciliation with the same nonce in 5 minutes.\n${message(error)}`,
+      );
+      return;
+    }
+    pendingFaucetRetry = undefined;
+    await clearPersistedFaucetRetry();
+    faucetBusy = false;
+    await bot.api.sendMessage(chatId, `Faucet reconciliation stopped: ${message(error)}\nNo new nonce was generated. Check this result before starting another claim.`);
+  }
+}
+
+const faucetRetryPath = join(process.cwd(), '.data', 'faucet-reconciliation.json');
+
+async function persistFaucetRetry(pending: NonNullable<typeof pendingFaucetRetry>): Promise<void> {
+  await mkdir(join(process.cwd(), '.data'), { recursive: true });
+  await writeFile(faucetRetryPath, JSON.stringify({ id: pending.id, address: pending.address, nonce: pending.nonce, chatId: pending.chatId, network: pending.network, attempts: pending.attempts }), {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+}
+
+async function clearPersistedFaucetRetry(): Promise<void> {
+  await unlink(faucetRetryPath).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+}
+
+async function resumeFaucetReconciliation(): Promise<void> {
+  try {
+    const saved = JSON.parse(await readFile(faucetRetryPath, 'utf8')) as { id?: unknown; address?: unknown; nonce?: unknown; chatId?: unknown; network?: unknown; attempts?: unknown };
+    const savedNetwork = saved.network ?? 'testnet';
+    if (typeof saved.id !== 'string' || typeof saved.address !== 'string' || typeof saved.nonce !== 'string'
+        || !/^\d+$/.test(saved.nonce) || typeof saved.chatId !== 'number' || !Number.isSafeInteger(saved.chatId)
+        || (savedNetwork !== 'testnet' && savedNetwork !== 'devnet')
+        || typeof saved.attempts !== 'number' || !Number.isSafeInteger(saved.attempts) || saved.attempts < 0 || saved.attempts >= 10) {
+      throw new Error('Saved faucet reconciliation state is invalid.');
+    }
+    faucetBusy = true;
+    const timer = setTimeout(() => { void reconcileFaucet(saved.chatId as number, saved.id as string); }, 5 * 60 * 1000);
+    pendingFaucetRetry = { id: saved.id, address: saved.address, nonce: saved.nonce, chatId: saved.chatId, network: savedNetwork, attempts: saved.attempts, timer };
+    console.log(`Resuming unresolved ${savedNetwork} faucet reconciliation with the same nonce ${saved.nonce}.`);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      console.error(`Could not resume faucet reconciliation: ${message(error)}`);
+    }
+  }
+}
+
+function faucetResultMessage(result: Awaited<ReturnType<typeof requestFaucet>>): string {
+  const amount = result.amount === undefined ? '' : ` Amount reported: ${result.amount} FLOP.`;
+  const status = result.finalized === true
+    ? 'Faucet claim finalized.'
+    : 'Faucet claim submitted but not yet finalized; the balance is not confirmed yet.';
+  return `${status}${amount}${result.tx_hash ? `\nTransaction: ${result.tx_hash}` : ''}${result.nonce !== undefined ? `\nClaim nonce: ${result.nonce}` : ''}`;
+}
+
+function errorOutput(error: unknown): string {
+  if (!error || typeof error !== 'object') return String(error ?? '');
+  const processError = error as Error & { stdout?: unknown; stderr?: unknown };
+  return [processError.message, processError.stdout, processError.stderr]
+    .filter((part): part is string => typeof part === 'string')
+    .join('\n');
+}
+
+function extractFaucetNonce(output: string): string | undefined {
+  const structured = extractCliError(output) as ({ nonce?: unknown } & ReturnType<typeof extractCliError>) | undefined;
+  if (typeof structured?.nonce === 'number' && Number.isSafeInteger(structured.nonce)) return String(structured.nonce);
+  if (typeof structured?.nonce === 'string' && /^\d+$/.test(structured.nonce)) return structured.nonce;
+  const match = output.match(/\bnonce\s*[:=]?\s*(\d{10,})/i);
+  return match?.[1];
+}
+
+bot.command('balance', async (ctx) => {
+  try {
+    if (!(await hasKeystore())) {
+      return ctx.reply('No wallet keystore found. Create it locally with `npm.cmd run wallet:new`, then use /balance.', { parse_mode: 'Markdown' });
+    }
+    const address = await walletAddress();
+    const balance = await accountBalance(address, inferenceNetwork);
+    const balanceLines = [`Free: ${formatFlop(balance.free)} FLOP`, `Reserved: ${formatFlop(balance.reserved)} FLOP`, `Source: ${inferenceNetwork} RPC`];
+    await ctx.reply([
+      `FLOP ${inferenceNetwork} balance`,
+      ...balanceLines,
+      `Address: ${address}`,
+    ].join('\n'));
+  } catch (error) {
+    await ctx.reply(`Could not check the wallet balance: ${message(error)}`);
+  }
+});
+
+bot.command('stats', async (ctx) => {
+  try {
+    const stats = await inferenceStats();
+    await ctx.reply([
+      'Inference requests recorded on this bot',
+      `Attempts: ${stats.attempts}`,
+      `Finalized settled sessions (scoring-phase eligibility is set by FLOP): ${stats.settled}`,
+      `Failed sessions: ${stats.failed}`,
+      `Pending settlement or interrupted: ${stats.pending}`,
+      `Gateway responses without wallet settlement evidence: ${stats.nonqualifying}`,
+      `Last started: ${stats.lastStartedAt ?? 'never'}`,
+    ].join('\n'));
+  } catch (error) {
+    await ctx.reply(`Could not read inference stats: ${message(error)}`);
+  }
+});
+
+bot.command('infer', async (ctx) => {
+  const prompt = ctx.match.trim();
+  if (!prompt) return ctx.reply('Usage: /infer <prompt>');
+  if (prompt.length > 1500) return ctx.reply('Prompt is too long (limit: 1,500 characters).');
+  if (paused) return ctx.reply('FLOPPY is paused. Use /resume first.');
+  if (busy) return ctx.reply('FLOPPY is handling another request. Try again shortly.');
+
+  busy = true;
+  let activityId: string | undefined;
+  let outcome: 'settled' | 'pending' | 'failed' | 'nonqualifying' = 'failed';
+  let failure: string | undefined;
+  try {
+    activityId = await recordInferenceStarted('gateway', 'credential-selected-model');
+    const selectedNetwork = inferenceNetwork;
+    await ctx.reply(`Submitting once to the FLOP ${selectedNetwork} gateway. Model and network-specific credential are read from the configured local credential file. Cost ceiling: ${config.FLOP_GATEWAY_MAX_COST} FLOP.`);
+    const result = await runGatewayInference(prompt, selectedNetwork);
+    outcome = 'nonqualifying';
+    await ctx.reply(`FLOP inference result (gateway response; no wallet settlement was verified, so this is not counted as qualifying activity):\n${result.slice(0, 3300)}`);
+  } catch (error) {
+    failure = message(error);
+    if (failure.toLowerCase().includes('outcome is unknown') || failure.toLowerCase().includes('settlement outcome is unknown')) {
+      outcome = 'pending';
+    }
+    const routeLabel = outcome === 'pending'
+      ? 'FLOP inference outcome is unresolved and recorded as pending'
+      : `FLOP ${inferenceNetwork} gateway request failed`;
+    await ctx.reply(`${routeLabel}: ${failure}`);
+  } finally {
+    if (activityId) {
+      try {
+        await recordInferenceFinished(activityId, { status: outcome, error: failure });
+      } catch (error) {
+        console.error('Could not persist inference stats:', message(error));
+      }
+    }
+    busy = false;
+  }
+});
+
+function formatFlop(raw: string): string {
+  const value = BigInt(raw);
+  const scale = 10n ** 18n;
+  const whole = value / scale;
+  const fraction = (value % scale).toString().padStart(18, '0').slice(0, 6).replace(/0+$/, '');
+  return fraction ? `${whole}.${fraction}` : whole.toString();
+}
+
+function message(error: unknown): string {
+  if (error && typeof error === 'object') {
+    const processError = error as Error & { stderr?: unknown; stdout?: unknown; code?: unknown };
+    const stdout = typeof processError.stdout === 'string' ? processError.stdout.trim() : '';
+    const stderr = typeof processError.stderr === 'string' ? processError.stderr.trim() : '';
+    for (const candidate of [stdout, stderr]) {
+      const structured = extractCliError(candidate);
+      if (structured?.message) {
+        const code = structured.code ? `${structured.code}: ` : '';
+        const next = structured.next ? ` Next: ${structured.next}` : '';
+        const retryable = structured.retryable ? ' This error is retryable.' : '';
+        return `${code}${structured.message}${next}${retryable}`.slice(0, 1000);
+      }
+    }
+    const output = stderr || stdout;
+    if (output) {
+      const sanitized = config.FLOP_KEY_PASSWORD
+        ? output.replaceAll(config.FLOP_KEY_PASSWORD, '[redacted]')
+        : output;
+      return sanitized.replace(/(bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[redacted]').slice(0, 1000);
+    }
+    if (processError.code !== undefined) return `FLOP CLI exited with code ${String(processError.code)}.`;
+    if (error instanceof Error) return error.message.slice(0, 1000);
+  }
+  return 'Unknown error';
+}
+
+function extractCliError(output: string): { code?: string; message?: string; next?: string; retryable?: boolean } | undefined {
+  for (let start = output.indexOf('{'); start >= 0; start = output.indexOf('{', start + 1)) {
+    let depth = 0;
+    let quoted = false;
+    let escaped = false;
+    for (let end = start; end < output.length; end += 1) {
+      const char = output[end];
+      if (quoted) {
+        if (escaped) escaped = false;
+        else if (char === '\\') escaped = true;
+        else if (char === '"') quoted = false;
+        continue;
+      }
+      if (char === '"') quoted = true;
+      else if (char === '{') depth += 1;
+      else if (char === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          try {
+            const parsed = JSON.parse(output.slice(start, end + 1)) as { ok?: boolean; code?: string; message?: string; next?: string; retryable?: boolean };
+            if (parsed.ok === false) return parsed;
+          } catch {
+            break;
+          }
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+bot.catch((error) => console.error('Telegram bot error:', error.message));
+await resumeFaucetReconciliation();
+await bot.start({ onStart: () => console.log('FLOPPY Telegram bot started (network selected in Telegram).') });
