@@ -142,6 +142,55 @@ export async function runGatewayInference(prompt: string, network: GatewayNetwor
   }
 }
 
+export type DirectMinerResult = {
+  reply?: string;
+  miner?: string;
+  channel?: string;
+  settle_tx?: string;
+  cooperative?: boolean;
+  verified_turns?: number;
+  completion_tokens?: string;
+};
+
+export function directMinerConfiguration(): {
+  miner: string;
+  model: string;
+  endpoint: string;
+  maxFlop: string;
+  authTokenEnv?: string;
+} {
+  if (!config.FLOP_DIRECT_MINER_SS58 || !config.FLOP_DIRECT_MODEL || !config.FLOP_DIRECT_ENDPOINT) {
+    throw new Error('Direct Miner route is not configured. Set FLOP_DIRECT_MINER_SS58, FLOP_DIRECT_MODEL, and FLOP_DIRECT_ENDPOINT in .env.');
+  }
+  return {
+    miner: config.FLOP_DIRECT_MINER_SS58,
+    model: config.FLOP_DIRECT_MODEL,
+    endpoint: config.FLOP_DIRECT_ENDPOINT,
+    maxFlop: config.FLOP_DIRECT_MAX_FLOP,
+    authTokenEnv: config.FLOP_DIRECT_AUTH_TOKEN_ENV,
+  };
+}
+
+export async function runDirectMinerInference(prompt: string, network: GatewayNetwork): Promise<DirectMinerResult> {
+  const direct = directMinerConfiguration();
+  const keystore = config.FLOP_DID_KEYSTORE_PATH ?? config.FLOP_KEYSTORE_PATH;
+  const args = [
+    '--network', network,
+    '--keystore', keystore,
+    '--password-env', 'FLOP_KEY_PASSWORD',
+    'session', 'run',
+    '--miner', direct.miner,
+    '--model', direct.model,
+    '--prompt', prompt,
+    '--max-flop', direct.maxFlop,
+    '--via', 'auto',
+    '--endpoint', direct.endpoint,
+    '--json',
+  ];
+  if (direct.authTokenEnv) args.splice(args.length - 1, 0, '--auth-token-env', direct.authTokenEnv);
+  return runJson<DirectMinerResult>(args, 1_300_000);
+}
+
 export async function hasKeystore(): Promise<boolean> {
   try {
     await readFile(resolve(config.FLOP_KEYSTORE_PATH));

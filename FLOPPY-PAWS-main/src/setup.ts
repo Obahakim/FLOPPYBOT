@@ -20,7 +20,7 @@ type Credential = { gateway: string; key: string; model: string };
 
 async function main(): Promise<void> {
   console.log('FLOPPY terminal setup');
-  console.log('Testnet gateway setup. Press Enter to accept suggested values. New token and password input is visible in this local terminal.');
+  console.log('Choose an inference route. Gateway uses a gateway credential; Direct Miner uses a configured miner and wallet.');
 
   const envText = await readFile('.env', 'utf8').catch((error: NodeJS.ErrnoException) => {
     if (error.code === 'ENOENT') return '';
@@ -32,11 +32,22 @@ async function main(): Promise<void> {
     return value?.trim() || undefined;
   };
 
+  const inferenceRoute = await askChoice(
+    'Inference route',
+    ['gateway', 'miner'] as const,
+    current('FLOP_INFERENCE_ROUTE') === 'miner' ? 'miner' : 'gateway',
+    {
+      gateway: 'requires an already-issued gateway credential; this setup validates Testnet credentials',
+      miner: 'direct session to a reachable miner; no gateway credential enrollment',
+    },
+  );
+
   const gateway = normalizeGateway(current('FLOP_GATEWAY_URL') ?? testnetGateway);
   const gatewayIssue = validateGatewayInput(gateway);
   if (gatewayIssue) throw new Error(gatewayIssue);
 
-  let credentialPath = current('FLOP_GATEWAY_CREDENTIAL_PATH')
+  let credentialPath = current('FLOP_TESTNET_GATEWAY_CREDENTIAL_PATH')
+    ?? current('FLOP_GATEWAY_CREDENTIAL_PATH')
     ?? join(homedir(), '.flop', 'testnet-wallet-agent-key.json');
 
   const botToken = await getBotToken(current('TELEGRAM_BOT_TOKEN'));
@@ -64,6 +75,7 @@ async function main(): Promise<void> {
   const keyPassword = await getKeyPassword(current('FLOP_KEY_PASSWORD'));
   const cliEntry = current('FLOP_CLI_ENTRY') ?? join('node_modules', '@flop-labs', 'cli', 'dist', 'cli.js');
   const gatewayMaxCost = current('FLOP_GATEWAY_MAX_COST') ?? '0.25';
+  const directConfig = inferenceRoute === 'miner' ? await askDirectMinerSettings(current) : undefined;
 
   if (accountAction === 'new') {
     await generateKeystore(cliEntry, keystorePath, keyPassword, 'ed25519');
@@ -90,14 +102,15 @@ async function main(): Promise<void> {
     FLOP_KEY_PASSWORD: keyPassword,
     FLOP_GATEWAY_MAX_COST: gatewayMaxCost,
     FLOP_GATEWAY_URL: gateway,
+    FLOP_INFERENCE_ROUTE: inferenceRoute,
   };
+  if (directConfig) Object.assign(envValues, directConfig);
 
-  await writeEnv(envText, envValues, ['FLOP_GATEWAY_CREDENTIAL_PATH']);
+  await writeEnv(envText, envValues);
   baseConfigurationSaved = true;
-  console.log('Local identity and base settings saved to .env before checking remote gateway services.');
+  console.log('Local identity and route settings saved to .env before checking remote services.');
 
-  {
-    const canEnroll = gateway === testnetGateway;
+  if (inferenceRoute === 'gateway') {
     const credentialExists = await isRegularFile(credentialPath);
     let credentialSource: 'enroll' | 'file' | 'skip' = credentialExists ? 'file' : 'skip';
     if (!credentialExists) {
@@ -106,7 +119,7 @@ async function main(): Promise<void> {
         ['enroll', 'file', 'skip'] as const,
         'skip',
         {
-          enroll: `request or reuse through the FLOP CLI${canEnroll ? ' (may request faucet funds)' : ' (official Testnet gateway only)'}`,
+          enroll: 'request or reuse a credential through the FLOP CLI',
           file: 'use a credential file you already have',
           skip: 'finish local setup and configure gateway access later',
         },
@@ -115,12 +128,11 @@ async function main(): Promise<void> {
 
     if (credentialSource === 'enroll') {
       try {
-        if (!canEnroll) throw new Error('CLI enrollment is only available for the configured official gateway.');
         credentialPath = await enrollGatewayCredential(cliEntry);
       } catch (error) {
         credentialSource = 'skip';
         console.error(`Gateway enrollment failed: ${error instanceof Error ? error.message : 'Unknown enrollment error.'}`);
-        console.log('Continuing with local setup. Gateway inference remains unavailable until a valid gateway credential is configured.');
+        console.log('Continuing with local setup. Gateway inference remains unavailable until a valid credential is configured.');
       }
     } else if (credentialSource === 'file' && !credentialExists) {
       credentialPath = await askValue(
@@ -134,15 +146,19 @@ async function main(): Promise<void> {
     if (credentialSource !== 'skip') {
       const credential = await readCredential(credentialPath, gateway);
       await verifyGateway(gateway, credential);
-      envValues.FLOP_GATEWAY_CREDENTIAL_PATH = credentialPath;
+      envValues.FLOP_TESTNET_GATEWAY_CREDENTIAL_PATH = credentialPath;
       console.log(`Gateway verified: ${gateway} (${credential.model})`);
     } else {
-      delete envValues.FLOP_GATEWAY_CREDENTIAL_PATH;
-      console.log('Gateway setup skipped. The bot and local DID are configured; gateway inference needs a credential before it can run.');
+      delete envValues.FLOP_TESTNET_GATEWAY_CREDENTIAL_PATH;
+      console.log('Gateway credential setup skipped. The bot and local DID are configured; Gateway inference needs a valid credential.');
     }
+  } else {
+    console.log('Direct Miner route selected. Gateway credential setup was skipped.');
   }
 
-  await writeEnv(envText, envValues, envValues.FLOP_GATEWAY_CREDENTIAL_PATH ? [] : ['FLOP_GATEWAY_CREDENTIAL_PATH']);
+  await writeEnv(envText, envValues, inferenceRoute === 'gateway' && !envValues.FLOP_TESTNET_GATEWAY_CREDENTIAL_PATH
+    ? ['FLOP_TESTNET_GATEWAY_CREDENTIAL_PATH', 'FLOP_GATEWAY_CREDENTIAL_PATH']
+    : []);
   console.log(`Configured agent identity: ${identity.did}`);
   console.log('Telegram faucet confirmation signs locally with the encrypted identity keystore.');
   console.log('.env saved. Keep it and the .data directory private; the account secret is encrypted in the keystore.');
@@ -161,6 +177,56 @@ async function askValue(
     const issue = await validate(answer);
     if (!issue) return answer;
     console.error(issue);
+  }
+}
+
+async function askDirectMinerSettings(current: (name: string) => string | undefined): Promise<Record<string, string>> {
+  const miner = await askValue(
+    'Direct Miner SS58 account',
+    current('FLOP_DIRECT_MINER_SS58'),
+    (value) => /^[1-9A-HJ-NP-Za-km-z]{32,50}$/.test(value)
+      ? undefined
+      : 'Enter the miner public SS58 account supplied by the miner operator.',
+  );
+  const model = await askValue(
+    'Exact registered model slug',
+    current('FLOP_DIRECT_MODEL'),
+    (value) => value.length >= 3 && value.length <= 200
+      ? undefined
+      : 'Enter the exact model slug supplied by the miner operator.',
+  );
+  const endpoint = await askValue(
+    'Miner session endpoint',
+    current('FLOP_DIRECT_ENDPOINT'),
+    validateDirectEndpoint,
+  );
+  const maxFlop = await askValue(
+    'Maximum direct session escrow in FLOP',
+    current('FLOP_DIRECT_MAX_FLOP') ?? '0.01',
+    (value) => /^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value) && Number(value) > 0 && Number(value) <= 100
+      ? undefined
+      : 'Enter a decimal amount greater than 0 and no more than 100 FLOP.',
+  );
+  const authTokenEnv = current('FLOP_DIRECT_AUTH_TOKEN_ENV');
+  return {
+    FLOP_DIRECT_MINER_SS58: miner,
+    FLOP_DIRECT_MODEL: model,
+    FLOP_DIRECT_ENDPOINT: endpoint,
+    FLOP_DIRECT_MAX_FLOP: maxFlop,
+    ...(authTokenEnv ? { FLOP_DIRECT_AUTH_TOKEN_ENV: authTokenEnv } : {}),
+  };
+}
+
+function validateDirectEndpoint(value: string): string | undefined {
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '::1'].includes(url.hostname))) {
+      return 'Miner endpoints must use HTTPS (HTTP is allowed only for a loopback endpoint).';
+    }
+    if (url.username || url.password || url.search || url.hash) return 'Miner endpoint must not contain credentials, a query, or a fragment.';
+    return undefined;
+  } catch {
+    return 'Enter a valid miner session endpoint URL.';
   }
 }
 
@@ -326,7 +392,7 @@ async function readCredential(path: string, gateway: string): Promise<Credential
   try {
     fileInfo = await lstat(credentialPath);
   } catch {
-    throw new Error(`Gateway credential file not found: ${credentialPath}. Obtain a ${gateway} credential through FLOP enrollment and retry setup.`);
+    throw new Error(`Gateway credential file not found: ${credentialPath}. Obtain a credential for ${gateway} through FLOP enrollment and retry setup.`);
   }
   if (!fileInfo.isFile() || fileInfo.isSymbolicLink()) throw new Error('Gateway credential path must be a regular local file, not a symlink.');
 
@@ -360,7 +426,7 @@ async function verifyGateway(gateway: string, credential: Credential): Promise<v
   }).catch(() => {
     throw new Error('Could not validate the gateway credential. Check the credential file and network connection.');
   });
-  if (!keyResponse.ok) throw new Error(`Gateway rejected the credential (HTTP ${keyResponse.status}). Enroll a valid credential for this network and retry.`);
+  if (!keyResponse.ok) throw new Error(`Gateway rejected the credential (HTTP ${keyResponse.status}). Use a valid credential already issued for this network.`);
   const status = await keyResponse.json() as {
     model_allowlist?: unknown;
     scope?: { model_allowlist?: unknown };

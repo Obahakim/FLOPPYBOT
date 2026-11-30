@@ -4,7 +4,7 @@ import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { config } from './config.js';
 import { inspectAgentIdentity } from './did.js';
-import { accountBalance, hasKeystore, networkStatus, requestFaucet, runGatewayInference, walletAddress, type GatewayNetwork } from './flop.js';
+import { accountBalance, directMinerConfiguration, hasKeystore, networkStatus, requestFaucet, runDirectMinerInference, runGatewayInference, walletAddress, type GatewayNetwork } from './flop.js';
 import { inferenceStats, recordInferenceFinished, recordInferenceStarted } from './usage.js';
 
 const bot = new Bot(config.TELEGRAM_BOT_TOKEN);
@@ -15,13 +15,26 @@ let pendingFaucetId: string | undefined;
 let pendingFaucetNetwork: GatewayNetwork | undefined;
 let pendingFaucetRetry: { id: string; address: string; nonce: string; chatId: number; network: GatewayNetwork; attempts: number; timer: NodeJS.Timeout } | undefined;
 let inferenceNetwork: GatewayNetwork = 'testnet';
+let inferenceRoute: 'gateway' | 'miner' = config.FLOP_INFERENCE_ROUTE;
+let pendingDirectRequest: { id: string; prompt: string; network: GatewayNetwork } | undefined;
+let setupComplete = false;
 
 bot.use(async (ctx, next) => {
   if (ctx.from?.id !== config.TELEGRAM_OWNER_ID || ctx.chat?.type !== 'private') return;
+  if (!setupComplete) {
+    const isStart = ctx.message?.text?.split(/\s+/, 1)[0]?.replace(/@\w+$/, '') === '/start';
+    const selectionCallback = ctx.callbackQuery?.data && /^(network:set:(testnet|devnet)|route:set:(gateway|miner))$/.test(ctx.callbackQuery.data);
+    if (!isStart && !selectionCallback) {
+      if (ctx.callbackQuery) await ctx.answerCallbackQuery({ text: 'Please start the bot first: send /start and choose a network and route.' });
+      else await ctx.reply('Please start the bot first by sending /start, then choose a network and inference route.');
+      return;
+    }
+  }
   await next();
 });
 
 bot.command('start', async (ctx) => {
+  setupComplete = false;
   await ctx.reply(`Choose FLOPPY's active network. Current selection: ${inferenceNetwork}. This controls inference, faucet, balance, and status.`, {
     reply_markup: new InlineKeyboard()
       .text('Use Testnet', 'network:set:testnet')
@@ -41,6 +54,7 @@ bot.command('help', async (ctx) => {
     '/resume — enable inference actions',
     '/infer <prompt> — request inference through the selected gateway',
     '/network [testnet|devnet] — select the active network',
+    '/route [gateway|miner] — select gateway or direct miner inference',
     `Per-request gateway cost ceiling: ${config.FLOP_GATEWAY_MAX_COST} FLOP.`,
     'Only the configured Telegram owner can use this bot.',
   ].join('\n'));
@@ -59,13 +73,51 @@ bot.command('network', async (ctx) => {
     return ctx.reply('Usage: /network testnet or /network devnet');
   }
   inferenceNetwork = requested;
-  await ctx.reply(`FLOPPY switched to ${inferenceNetwork}. Inference, faucet, balance, and status now use this network.`);
+  await ctx.reply(`FLOPPY switched to ${inferenceNetwork}; inference route remains ${inferenceRoute}.`);
 });
 
 bot.callbackQuery(/^network:set:(testnet|devnet)$/, async (ctx) => {
+  const wasConfigured = setupComplete;
   inferenceNetwork = ctx.match[1] as GatewayNetwork;
-  await ctx.answerCallbackQuery({ text: `Inference switched to ${inferenceNetwork}.` });
-  await ctx.editMessageText(`FLOPPY network set to ${inferenceNetwork}. Inference, faucet, balance, and status now use this network. Use /help for commands.`);
+  await ctx.answerCallbackQuery({ text: `Network set to ${inferenceNetwork}.` });
+  await ctx.editMessageText(`FLOPPY network set to ${inferenceNetwork}.${wasConfigured ? ` Inference route remains ${inferenceRoute}.` : ''}`);
+  if (!wasConfigured) {
+    const chatId = ctx.chat?.id ?? ctx.from?.id;
+    if (chatId) await askInferenceRoute(chatId);
+  }
+});
+
+function askInferenceRoute(chatId: number): Promise<unknown> {
+  return bot.api.sendMessage(chatId, `Choose the ${networkLabel()} inference route:`, {
+    reply_markup: new InlineKeyboard()
+      .text('Direct Miner', 'route:set:miner')
+      .text(`${networkLabel()} Gateway`, 'route:set:gateway'),
+  });
+}
+
+function networkLabel(): string {
+  return inferenceNetwork === 'devnet' ? 'Devnet' : 'Testnet';
+}
+
+bot.command('route', async (ctx) => {
+  const requested = ctx.match.trim().toLowerCase();
+  if (!requested) {
+    return ctx.reply(`Inference route: ${inferenceRoute}. Choose a route:`, {
+      reply_markup: new InlineKeyboard()
+        .text(`${networkLabel()} Gateway`, 'route:set:gateway')
+        .text('Direct Miner', 'route:set:miner'),
+    });
+  }
+  if (requested !== 'gateway' && requested !== 'miner') return ctx.reply('Usage: /route gateway or /route miner');
+  inferenceRoute = requested;
+  await ctx.reply(`Inference route set to ${inferenceRoute}.`);
+});
+
+bot.callbackQuery(/^route:set:(gateway|miner)$/, async (ctx) => {
+  inferenceRoute = ctx.match[1] as 'gateway' | 'miner';
+  setupComplete = true;
+  await ctx.answerCallbackQuery({ text: `Route set to ${inferenceRoute}.` });
+  await ctx.editMessageText(`Inference route set to ${inferenceRoute === 'gateway' ? `${inferenceNetwork} gateway` : 'Direct Miner'}. Network commands use ${inferenceNetwork}.`);
 });
 
 bot.command('pause', async (ctx) => {
@@ -301,6 +353,22 @@ bot.command('infer', async (ctx) => {
   if (paused) return ctx.reply('FLOPPY is paused. Use /resume first.');
   if (busy) return ctx.reply('FLOPPY is handling another request. Try again shortly.');
 
+  if (inferenceRoute === 'miner') {
+    let direct;
+    try {
+      direct = directMinerConfiguration();
+    } catch (error) {
+      return ctx.reply(message(error));
+    }
+    busy = true;
+    const id = randomUUID();
+    pendingDirectRequest = { id, prompt, network: inferenceNetwork };
+    return ctx.reply(
+      `Direct Miner request to ${direct.miner} on ${inferenceNetwork}. Escrow: ${direct.maxFlop} FLOP. A cooperative close pays the miner the full escrow; chain fees are additional. Continue?`,
+      { reply_markup: new InlineKeyboard().text('Confirm spend', `direct:confirm:${id}`).text('Cancel', `direct:cancel:${id}`) },
+    );
+  }
+
   busy = true;
   let activityId: string | undefined;
   let outcome: 'settled' | 'pending' | 'failed' | 'nonqualifying' = 'failed';
@@ -333,6 +401,62 @@ bot.command('infer', async (ctx) => {
   }
 });
 
+bot.callbackQuery(/^direct:cancel:(.+)$/, async (ctx) => {
+  if (!pendingDirectRequest || ctx.match[1] !== pendingDirectRequest.id) {
+    return ctx.answerCallbackQuery({ text: 'This direct request is no longer active.' });
+  }
+  pendingDirectRequest = undefined;
+  busy = false;
+  await ctx.answerCallbackQuery({ text: 'Direct request cancelled.' });
+  await ctx.editMessageReplyMarkup();
+  await ctx.reply('Direct Miner request cancelled. No transaction was submitted.');
+});
+
+bot.callbackQuery(/^direct:confirm:(.+)$/, async (ctx) => {
+  const pending = pendingDirectRequest;
+  if (!pending || ctx.match[1] !== pending.id) {
+    return ctx.answerCallbackQuery({ text: 'This direct request is no longer active.' });
+  }
+  pendingDirectRequest = undefined;
+  await ctx.answerCallbackQuery({ text: 'Submitting the approved direct request.' });
+  await ctx.editMessageReplyMarkup();
+
+  let activityId: string | undefined;
+  let outcome: 'settled' | 'pending' | 'failed' = 'failed';
+  let failure: string | undefined;
+  let channel: string | undefined;
+  let settleTx: string | undefined;
+  try {
+    const direct = directMinerConfiguration();
+    activityId = await recordInferenceStarted('direct-miner', direct.model);
+    await ctx.reply(`Submitting once to miner ${direct.miner} on ${pending.network} with ${direct.maxFlop} FLOP escrow.`);
+    const result = await runDirectMinerInference(pending.prompt, pending.network);
+    channel = result.channel;
+    settleTx = result.settle_tx;
+    outcome = result.settle_tx ? 'settled' : 'pending';
+    const details = [
+      result.miner ? `Miner: ${result.miner}` : undefined,
+      result.channel ? `Channel: ${result.channel}` : undefined,
+      result.verified_turns !== undefined ? `Verified turns: ${result.verified_turns}` : undefined,
+      result.settle_tx ? `Settlement: ${result.settle_tx}` : 'Settlement transaction was not reported; inspect channel state before retrying.',
+    ].filter(Boolean).join('\n');
+    await ctx.reply(`Direct Miner reply${outcome === 'settled' ? ' (settlement reported)' : ' (settlement pending)'}:\n${(result.reply ?? 'The CLI returned no reply text.').slice(0, 2500)}\n\n${details}`);
+  } catch (error) {
+    failure = message(error);
+    if (/\bchannel\b\s*:?\s*0x[0-9a-f]{16,}/i.test(failure) || /inspect finalized channel|recovery:/i.test(failure)) outcome = 'pending';
+    await ctx.reply(`${outcome === 'pending' ? 'Direct Miner result may be unresolved; inspect the reported channel before retrying' : 'Direct Miner request failed'}: ${failure}`);
+  } finally {
+    if (activityId) {
+      try {
+        await recordInferenceFinished(activityId, { status: outcome, channel, settleTx, error: failure });
+      } catch (error) {
+        console.error('Could not persist direct inference stats:', message(error));
+      }
+    }
+    busy = false;
+  }
+});
+
 function formatFlop(raw: string): string {
   const value = BigInt(raw);
   const scale = 10n ** 18n;
@@ -352,7 +476,9 @@ function message(error: unknown): string {
         const code = structured.code ? `${structured.code}: ` : '';
         const next = structured.next ? ` Next: ${structured.next}` : '';
         const retryable = structured.retryable ? ' This error is retryable.' : '';
-        return `${code}${structured.message}${next}${retryable}`.slice(0, 1000);
+        const channel = structured.channel ? ` Channel: ${structured.channel}.` : '';
+        const recovery = structured.recovery ? ` Recovery: ${structured.recovery}.` : '';
+        return `${code}${structured.message}${channel}${recovery}${next}${retryable}`.slice(0, 1000);
       }
     }
     const output = stderr || stdout;
@@ -368,7 +494,7 @@ function message(error: unknown): string {
   return 'Unknown error';
 }
 
-function extractCliError(output: string): { code?: string; message?: string; next?: string; retryable?: boolean } | undefined {
+function extractCliError(output: string): { code?: string; message?: string; next?: string; retryable?: boolean; channel?: string; recovery?: string } | undefined {
   for (let start = output.indexOf('{'); start >= 0; start = output.indexOf('{', start + 1)) {
     let depth = 0;
     let quoted = false;
@@ -387,7 +513,7 @@ function extractCliError(output: string): { code?: string; message?: string; nex
         depth -= 1;
         if (depth === 0) {
           try {
-            const parsed = JSON.parse(output.slice(start, end + 1)) as { ok?: boolean; code?: string; message?: string; next?: string; retryable?: boolean };
+            const parsed = JSON.parse(output.slice(start, end + 1)) as { ok?: boolean; code?: string; message?: string; next?: string; retryable?: boolean; channel?: string; recovery?: string };
             if (parsed.ok === false) return parsed;
           } catch {
             break;
