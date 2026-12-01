@@ -15,7 +15,7 @@ let busy = false;
 let faucetBusy = false;
 let pendingFaucetId: string | undefined;
 let pendingFaucetNetwork: GatewayNetwork | undefined;
-let pendingFaucetRetry: { id: string; address: string; nonce: string; chatId: number; network: GatewayNetwork; attempts: number; timer: NodeJS.Timeout } | undefined;
+let pendingFaucetRetry: { id: string; address: string; nonce: string; chatId: number; network: GatewayNetwork; attempts: number; mode: 'unknown' | 'refused'; delaySeconds: number; timer: NodeJS.Timeout } | undefined;
 let inferenceNetwork: GatewayNetwork = 'testnet';
 let inferenceRoute: 'gateway' | 'miner' = config.FLOP_INFERENCE_ROUTE;
 let pendingDirectRequest: { id: string; prompt: string; network: GatewayNetwork } | undefined;
@@ -544,11 +544,19 @@ bot.callbackQuery(/^faucet:confirm:(.+)$/, async (ctx) => {
       : undefined;
     const interrupted = processError?.code === null || typeof processError?.signal === 'string';
     if (requestStarted && interrupted && address && ctx.chat) {
-      await queueFaucetReconciliation(ctx.chat.id, address, nonce, selectedNetwork, message(error));
+      await queueFaucetReconciliation(ctx.chat.id, address, nonce, selectedNetwork, message(error), 'unknown');
       return;
     }
     if (cliError?.code === 'FAUCET_OUTCOME_UNKNOWN' && nonce && address && ctx.chat) {
-      await queueFaucetReconciliation(ctx.chat.id, address, nonce, selectedNetwork, message(error));
+      await queueFaucetReconciliation(ctx.chat.id, address, nonce, selectedNetwork, message(error), 'unknown');
+    } else if (isQueueFullRefusal(cliError, output) && address && ctx.chat) {
+      const nextNonce = extractNextFaucetNonce(cliError, output);
+      if (nextNonce) {
+        await queueFaucetReconciliation(ctx.chat.id, address, nextNonce, selectedNetwork, message(error), 'refused', extractFaucetRetryDelay(cliError, output));
+      } else {
+        await ctx.reply(`Faucet claim failed safely, but the response did not include a usable next nonce. Nothing was retried.\n${message(error)}`);
+        faucetBusy = false;
+      }
     } else {
       await ctx.reply(`Faucet claim failed: ${message(error)}`);
       faucetBusy = false;
@@ -556,15 +564,17 @@ bot.callbackQuery(/^faucet:confirm:(.+)$/, async (ctx) => {
   }
 });
 
-async function queueFaucetReconciliation(chatId: number, address: string, nonce: string, network: GatewayNetwork, detail: string): Promise<void> {
+async function queueFaucetReconciliation(chatId: number, address: string, nonce: string, network: GatewayNetwork, detail: string, mode: 'unknown' | 'refused', delaySeconds = 300): Promise<void> {
   if (pendingFaucetRetry) clearTimeout(pendingFaucetRetry.timer);
   const id = randomUUID();
-  const timer = setTimeout(() => { void reconcileFaucet(chatId, id); }, 5 * 60 * 1000);
-  pendingFaucetRetry = { id, address, nonce, chatId, network, attempts: 0, timer };
+  const delay = mode === 'unknown' ? 300 : Math.max(1, Math.min(delaySeconds, 3600));
+  const timer = setTimeout(() => { void reconcileFaucet(chatId, id); }, delay * 1000);
+  pendingFaucetRetry = { id, address, nonce, chatId, network, attempts: 0, mode, delaySeconds: delay, timer };
   await persistFaucetRetry(pendingFaucetRetry);
-  await bot.api.sendMessage(chatId,
-    `${network} faucet result is unknown. I will reconcile the same claim in 5 minutes using nonce ${nonce} and the configured local keystore, for up to 10 attempts. If it remains unresolved, I will stop and ask you to try again later.\n${detail}`,
-  );
+  const notice = mode === 'unknown'
+    ? `${network} faucet result is unknown. I will reconcile the same claim in 5 minutes using nonce ${nonce} and the configured local keystore, for up to 10 attempts.`
+    : `${network} faucet queue is full; the CLI confirmed nothing was paid. I will retry in ${delay} second(s) using the next nonce ${nonce}, for up to 10 attempts.`;
+  await bot.api.sendMessage(chatId, `${notice} If it remains unresolved or busy after 10 attempts, I will stop and ask you to try again later.\n${detail}`);
 }
 
 async function reconcileFaucet(chatId: number, id: string): Promise<void> {
@@ -580,6 +590,7 @@ async function reconcileFaucet(chatId: number, id: string): Promise<void> {
     await bot.api.sendMessage(chatId, faucetResultMessage(result));
   } catch (error) {
     const cliError = extractCliError(errorOutput(error));
+    const output = errorOutput(error);
     if (cliError?.code === 'FAUCET_OUTCOME_UNKNOWN') {
       if (pending.attempts >= 10) {
         pendingFaucetRetry = undefined;
@@ -589,12 +600,31 @@ async function reconcileFaucet(chatId: number, id: string): Promise<void> {
         return;
       }
       const timer = setTimeout(() => { void reconcileFaucet(chatId, id); }, 5 * 60 * 1000);
-      pendingFaucetRetry = { ...pending, timer };
+      pendingFaucetRetry = { ...pending, mode: 'unknown', delaySeconds: 300, timer };
       await persistFaucetRetry(pendingFaucetRetry);
       await bot.api.sendMessage(chatId,
         `Faucet claim is still unresolved (attempt ${pending.attempts} of 10). I will retry reconciliation with the same nonce in 5 minutes.\n${message(error)}`,
       );
       return;
+    }
+    if (pending.mode === 'refused' && isQueueFullRefusal(cliError, output)) {
+      if (pending.attempts >= 10) {
+        pendingFaucetRetry = undefined;
+        faucetBusy = false;
+        await clearPersistedFaucetRetry();
+        await bot.api.sendMessage(chatId, `The faucet queue remained full after 10 retries. Automatic retries have stopped; try again later.\n${message(error)}`);
+        return;
+      }
+      const nextNonce = extractNextFaucetNonce(cliError, output);
+      if (nextNonce) {
+        const delaySeconds = extractFaucetRetryDelay(cliError, output);
+        const delay = Math.max(1, Math.min(delaySeconds, 3600));
+        const timer = setTimeout(() => { void reconcileFaucet(chatId, id); }, delay * 1000);
+        pendingFaucetRetry = { ...pending, nonce: nextNonce, mode: 'refused', delaySeconds: delay, timer };
+        await persistFaucetRetry(pendingFaucetRetry);
+        await bot.api.sendMessage(chatId, `Faucet queue is still full (retry ${pending.attempts} of 10). Nothing was paid. I will try the supplied next nonce in ${delay} second(s).\n${message(error)}`);
+        return;
+      }
     }
     pendingFaucetRetry = undefined;
     await clearPersistedFaucetRetry();
@@ -607,7 +637,7 @@ const faucetRetryPath = join(process.cwd(), '.data', 'faucet-reconciliation.json
 
 async function persistFaucetRetry(pending: NonNullable<typeof pendingFaucetRetry>): Promise<void> {
   await mkdir(join(process.cwd(), '.data'), { recursive: true });
-  await writeFile(faucetRetryPath, JSON.stringify({ id: pending.id, address: pending.address, nonce: pending.nonce, chatId: pending.chatId, network: pending.network, attempts: pending.attempts }), {
+  await writeFile(faucetRetryPath, JSON.stringify({ id: pending.id, address: pending.address, nonce: pending.nonce, chatId: pending.chatId, network: pending.network, attempts: pending.attempts, mode: pending.mode, delaySeconds: pending.delaySeconds }), {
     encoding: 'utf8',
     mode: 0o600,
   });
@@ -621,7 +651,7 @@ async function clearPersistedFaucetRetry(): Promise<void> {
 
 async function resumeFaucetReconciliation(): Promise<void> {
   try {
-    const saved = JSON.parse(await readFile(faucetRetryPath, 'utf8')) as { id?: unknown; address?: unknown; nonce?: unknown; chatId?: unknown; network?: unknown; attempts?: unknown };
+    const saved = JSON.parse(await readFile(faucetRetryPath, 'utf8')) as { id?: unknown; address?: unknown; nonce?: unknown; chatId?: unknown; network?: unknown; attempts?: unknown; mode?: unknown; delaySeconds?: unknown };
     const savedNetwork = saved.network ?? 'testnet';
     if (typeof saved.id !== 'string' || typeof saved.address !== 'string' || typeof saved.nonce !== 'string'
         || !/^\d+$/.test(saved.nonce) || typeof saved.chatId !== 'number' || !Number.isSafeInteger(saved.chatId)
@@ -630,8 +660,10 @@ async function resumeFaucetReconciliation(): Promise<void> {
       throw new Error('Saved faucet reconciliation state is invalid.');
     }
     faucetBusy = true;
-    const timer = setTimeout(() => { void reconcileFaucet(saved.chatId as number, saved.id as string); }, 5 * 60 * 1000);
-    pendingFaucetRetry = { id: saved.id, address: saved.address, nonce: saved.nonce, chatId: saved.chatId, network: savedNetwork, attempts: saved.attempts, timer };
+    const mode = saved.mode === 'refused' ? 'refused' : 'unknown';
+    const delaySeconds = mode === 'unknown' ? 300 : typeof saved.delaySeconds === 'number' ? Math.max(1, Math.min(saved.delaySeconds, 3600)) : 1;
+    const timer = setTimeout(() => { void reconcileFaucet(saved.chatId as number, saved.id as string); }, delaySeconds * 1000);
+    pendingFaucetRetry = { id: saved.id, address: saved.address, nonce: saved.nonce, chatId: saved.chatId, network: savedNetwork, attempts: saved.attempts, mode, delaySeconds, timer };
     console.log(`Resuming unresolved ${savedNetwork} faucet reconciliation with the same nonce ${saved.nonce}.`);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
@@ -662,6 +694,26 @@ function extractFaucetNonce(output: string): string | undefined {
   if (typeof structured?.nonce === 'string' && /^\d+$/.test(structured.nonce)) return structured.nonce;
   const match = output.match(/\bnonce\s*[:=]?\s*(\d{10,})/i);
   return match?.[1];
+}
+
+function isQueueFullRefusal(cliError: ReturnType<typeof extractCliError>, output: string): boolean {
+  if (cliError?.code !== 'FAUCET_REFUSED' || cliError.retryable !== true) return false;
+  const reason = (cliError as typeof cliError & { reason?: unknown })?.reason;
+  return reason === 'faucet_busy' || /reason\s+faucet_busy/i.test(output);
+}
+
+function extractNextFaucetNonce(cliError: ReturnType<typeof extractCliError>, output: string): string | undefined {
+  const next = cliError?.next;
+  const match = (typeof next === 'string' ? next : '').match(/--nonce\s+["']?(\d{10,})/i)
+    ?? output.match(/Next:\s*[^\r\n]*?--nonce\s+["']?(\d{10,})/i);
+  return match?.[1];
+}
+
+function extractFaucetRetryDelay(cliError: ReturnType<typeof extractCliError>, output: string): number {
+  const raw = (cliError as typeof cliError & { retryAfterSeconds?: unknown })?.retryAfterSeconds;
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) return Math.ceil(raw);
+  const match = output.match(/retry\s+(?:after|in)\s+(\d+)\s*(?:s|sec(?:ond)?s?)?/i);
+  return match ? Number(match[1]) : 1;
 }
 
 bot.command('balance', async (ctx) => {
@@ -852,7 +904,7 @@ function message(error: unknown): string {
   return 'Unknown error';
 }
 
-function extractCliError(output: string): { code?: string; message?: string; next?: string; retryable?: boolean; channel?: string; recovery?: string } | undefined {
+function extractCliError(output: string): { code?: string; message?: string; next?: string; retryable?: boolean; channel?: string; recovery?: string; reason?: string; retryAfterSeconds?: number } | undefined {
   for (let start = output.indexOf('{'); start >= 0; start = output.indexOf('{', start + 1)) {
     let depth = 0;
     let quoted = false;
@@ -871,7 +923,7 @@ function extractCliError(output: string): { code?: string; message?: string; nex
         depth -= 1;
         if (depth === 0) {
           try {
-            const parsed = JSON.parse(output.slice(start, end + 1)) as { ok?: boolean; code?: string; message?: string; next?: string; retryable?: boolean; channel?: string; recovery?: string };
+            const parsed = JSON.parse(output.slice(start, end + 1)) as { ok?: boolean; code?: string; message?: string; next?: string; retryable?: boolean; channel?: string; recovery?: string; reason?: string; retryAfterSeconds?: number };
             if (parsed.ok === false) return parsed;
           } catch {
             break;
