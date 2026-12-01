@@ -59,11 +59,13 @@ export async function requestFaucet(address: string, network: GatewayNetwork, no
 
 export async function accountBalance(address: string, network: GatewayNetwork): Promise<{ source: 'rpc'; free: string; reserved: string }> {
   try {
-    const balance = await runJson<{ free: string; reserved: string }>(['--network', network, 'balance', address]);
+    // Allow the CLI's bounded RPC connection attempts to finish and return its
+    // structured error instead of having the parent kill it at the same time.
+    const balance = await runJson<{ free: string; reserved: string }>(['--network', network, 'balance', address], 60_000);
     return { source: 'rpc', ...balance };
   } catch (rpcError) {
     const rpcMessage = rpcError instanceof Error ? rpcError.message : 'RPC query failed';
-      throw new Error(`${network} RPC balance is unavailable (${rpcMessage}).`);
+    throw new Error(`${network} RPC balance is unavailable (${rpcMessage}).`);
   }
 }
 

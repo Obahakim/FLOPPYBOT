@@ -523,18 +523,30 @@ bot.callbackQuery(/^faucet:confirm:(.+)$/, async (ctx) => {
   const selectedNetwork = pendingFaucetNetwork ?? inferenceNetwork;
   pendingFaucetNetwork = undefined;
   let address: string | undefined;
+  const requestNonce = Date.now().toString();
+  let requestStarted = false;
   try {
     if (!process.stdout.isTTY) throw new Error('The local bot terminal is unavailable; no faucet claim was signed. Start the bot from an interactive terminal.');
     address = await walletAddress();
     console.log(`Telegram owner approved a ${selectedNetwork} faucet claim for ${address}; signing locally in the FLOP CLI.`);
     await ctx.editMessageReplyMarkup();
     await ctx.reply(`Local signer is processing the claim for ${address}. The signing key and password stay on this machine.`);
-    const result = await requestFaucet(address, selectedNetwork);
+    requestStarted = true;
+    const result = await requestFaucet(address, selectedNetwork, requestNonce);
     await ctx.reply(faucetResultMessage(result));
     faucetBusy = false;
   } catch (error) {
-    const cliError = extractCliError(errorOutput(error));
-    const nonce = extractFaucetNonce(errorOutput(error));
+    const output = errorOutput(error);
+    const cliError = extractCliError(output);
+    const nonce = extractFaucetNonce(output) ?? requestNonce;
+    const processError = error && typeof error === 'object'
+      ? error as Error & { code?: unknown; signal?: unknown }
+      : undefined;
+    const interrupted = processError?.code === null || typeof processError?.signal === 'string';
+    if (requestStarted && interrupted && address && ctx.chat) {
+      await queueFaucetReconciliation(ctx.chat.id, address, nonce, selectedNetwork, message(error));
+      return;
+    }
     if (cliError?.code === 'FAUCET_OUTCOME_UNKNOWN' && nonce && address && ctx.chat) {
       await queueFaucetReconciliation(ctx.chat.id, address, nonce, selectedNetwork, message(error));
     } else {
@@ -808,7 +820,7 @@ function formatFlop(raw: string): string {
 
 function message(error: unknown): string {
   if (error && typeof error === 'object') {
-    const processError = error as Error & { stderr?: unknown; stdout?: unknown; code?: unknown };
+    const processError = error as Error & { stderr?: unknown; stdout?: unknown; code?: unknown; signal?: unknown; killed?: unknown };
     const stdout = typeof processError.stdout === 'string' ? processError.stdout.trim() : '';
     const stderr = typeof processError.stderr === 'string' ? processError.stderr.trim() : '';
     for (const candidate of [stdout, stderr]) {
@@ -828,6 +840,11 @@ function message(error: unknown): string {
         ? output.replaceAll(config.FLOP_KEY_PASSWORD, '[redacted]')
         : output;
       return sanitized.replace(/(bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[redacted]').slice(0, 1000);
+    }
+    if (processError.code === null || processError.code === 'null') {
+      const signal = typeof processError.signal === 'string' ? ` by ${processError.signal}` : '';
+      const killed = processError.killed === true ? ' was killed' : ' was interrupted';
+      return `FLOP CLI process${killed}${signal}; it may have been terminated before returning its own error.`;
     }
     if (processError.code !== undefined) return `FLOP CLI exited with code ${String(processError.code)}.`;
     if (error instanceof Error) return error.message.slice(0, 1000);

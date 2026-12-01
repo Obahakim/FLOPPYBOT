@@ -37,6 +37,16 @@ npm run setup
 
 On macOS or Linux, use `cp .env.example .env` instead of `Copy-Item`.
 
+### Update the FLOP CLI and SDK
+
+From PowerShell in the project directory, run:
+
+```powershell
+npm install @flop-labs/cli@latest @flop-labs/sdk@latest
+```
+
+Restart FLOPPY after updating so the bot loads the new packages.
+
 Setup asks whether the user intends to use Gateway or Direct Miner, then asks for the Telegram token, numeric owner ID, and a password for the encrypted wallet keystore. It creates or reuses a local agent identity. The chosen route is saved as the startup default; `/start` still asks the user to choose a network and route for the current run. Gateway setup offers CLI enrollment, an existing Testnet credential file, or skip. Enrollment may currently be unavailable under FLOP's issuer policy; if so, setup continues and the user can skip gateway access. Direct Miner setup asks whether to reuse the miner saved in `.env` or request a new Testnet selection from the independent FLOP Testnet miner picker. A new selection uses Qwen3-8B and a 3.5 FLOP target escrow; the picker may return a higher amount based on availability. The selected miner address, model, endpoint, and escrow are saved to `.env`. Setup also asks whether to enable daily automatic wallet inference; it is off by default. This route does not request a gateway credential.
 
 The `.env` file and `.data` directory contain private, machine-specific configuration and wallet files. They are Git-ignored. Do not commit or share them. Each person cloning the repository must create their own local files.
