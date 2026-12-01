@@ -183,7 +183,9 @@ export async function runDirectMinerInference(prompt: string, network: GatewayNe
     '--model', direct.model,
     '--prompt', prompt,
     '--max-flop', direct.maxFlop,
-    '--via', 'auto',
+    '--max-duration', '1200',
+    '--max-tokens', '256',
+    '--via', 'force',
     '--endpoint', direct.endpoint,
     '--json',
   ];

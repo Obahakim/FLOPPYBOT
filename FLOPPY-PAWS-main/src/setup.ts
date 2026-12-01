@@ -6,6 +6,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { parse } from 'dotenv';
 import { inspectAgentIdentity } from './did.js';
+import { pickTestnetMiner } from './miner-picker.js';
 
 const execFileAsync = promisify(execFile);
 let terminal: ReadlineInterface | undefined;
@@ -76,6 +77,17 @@ async function main(): Promise<void> {
   const cliEntry = current('FLOP_CLI_ENTRY') ?? join('node_modules', '@flop-labs', 'cli', 'dist', 'cli.js');
   const gatewayMaxCost = current('FLOP_GATEWAY_MAX_COST') ?? '0.25';
   const directConfig = inferenceRoute === 'miner' ? await askDirectMinerSettings(current) : undefined;
+  const autoInferEnabled = inferenceRoute === 'miner'
+    ? await askChoice(
+      'Automatic wallet-paid inference',
+      ['yes', 'no'] as const,
+      current('FLOP_AUTO_INFER_ENABLED') === 'true' ? 'yes' : 'no',
+      {
+        yes: '3–5 random prompts daily, 08:00–22:00 Africa/Lagos, up to 17.5 FLOP escrow per day plus fees',
+        no: 'only run inference when requested in Telegram',
+      },
+    ) === 'yes'
+    : false;
 
   if (accountAction === 'new') {
     await generateKeystore(cliEntry, keystorePath, keyPassword, 'ed25519');
@@ -103,6 +115,7 @@ async function main(): Promise<void> {
     FLOP_GATEWAY_MAX_COST: gatewayMaxCost,
     FLOP_GATEWAY_URL: gateway,
     FLOP_INFERENCE_ROUTE: inferenceRoute,
+    ...(inferenceRoute === 'miner' ? { FLOP_AUTO_INFER_ENABLED: String(autoInferEnabled) } : {}),
   };
   if (directConfig) Object.assign(envValues, directConfig);
 
@@ -181,40 +194,74 @@ async function askValue(
 }
 
 async function askDirectMinerSettings(current: (name: string) => string | undefined): Promise<Record<string, string>> {
-  const miner = await askValue(
-    'Direct Miner SS58 account',
-    current('FLOP_DIRECT_MINER_SS58'),
-    (value) => /^[1-9A-HJ-NP-Za-km-z]{32,50}$/.test(value)
-      ? undefined
-      : 'Enter the miner public SS58 account supplied by the miner operator.',
+  const savedMiner = current('FLOP_DIRECT_MINER_SS58');
+  const savedModel = current('FLOP_DIRECT_MODEL');
+  const savedEndpoint = current('FLOP_DIRECT_ENDPOINT');
+  const hasConfiguredMiner = Boolean(savedMiner && savedModel && savedEndpoint);
+  const choice = await askChoice(
+    'Direct Miner selection',
+    ['configured', 'new'] as const,
+    hasConfiguredMiner ? 'configured' : 'new',
+    {
+      configured: hasConfiguredMiner ? 'reuse the miner saved in .env' : 'no complete miner is saved in .env',
+      new: 'pick an available Testnet miner for qwen/qwen3-8b',
+    },
   );
-  const model = await askValue(
-    'Exact registered model slug',
-    current('FLOP_DIRECT_MODEL'),
-    (value) => value.length >= 3 && value.length <= 200
-      ? undefined
-      : 'Enter the exact model slug supplied by the miner operator.',
-  );
-  const endpoint = await askValue(
-    'Miner session endpoint',
-    current('FLOP_DIRECT_ENDPOINT'),
-    validateDirectEndpoint,
-  );
-  const maxFlop = await askValue(
-    'Maximum direct session escrow in FLOP',
-    current('FLOP_DIRECT_MAX_FLOP') ?? '0.01',
-    (value) => /^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value) && Number(value) > 0 && Number(value) <= 100
-      ? undefined
-      : 'Enter a decimal amount greater than 0 and no more than 100 FLOP.',
-  );
-  const authTokenEnv = current('FLOP_DIRECT_AUTH_TOKEN_ENV');
+
+  let miner: string;
+  let model: string;
+  let endpoint: string;
+  let maxFlop: string;
+  let authTokenEnv = current('FLOP_DIRECT_AUTH_TOKEN_ENV');
+  if (choice === 'new') {
+    const picked = await pickTestnetMiner();
+    miner = picked.miner;
+    model = picked.model;
+    endpoint = picked.endpoint;
+    maxFlop = picked.maxFlop;
+    // Do not carry a bearer-token environment variable from a different miner.
+    authTokenEnv = undefined;
+    console.log(`Selected Testnet miner ${miner} (${model}) at ${endpoint}; escrow ${maxFlop} FLOP.`);
+  } else {
+    miner = await askValue(
+      'Direct Miner SS58 account',
+      savedMiner,
+      (value) => /^[1-9A-HJ-NP-Za-km-z]{32,50}$/.test(value)
+        ? undefined
+        : 'Enter the miner public SS58 account supplied by the miner operator.',
+    );
+    model = await askValue(
+      'Exact registered model slug',
+      savedModel,
+      (value) => value.length >= 3 && value.length <= 200
+        ? undefined
+        : 'Enter the exact model slug supplied by the miner operator.',
+    );
+    endpoint = await askValue(
+      'Miner session endpoint',
+      savedEndpoint,
+      validateDirectEndpoint,
+    );
+    maxFlop = await askValue(
+      'Maximum direct session escrow in FLOP',
+      current('FLOP_DIRECT_MAX_FLOP') ?? '3.5',
+      validateDirectEscrow,
+    );
+  }
   return {
     FLOP_DIRECT_MINER_SS58: miner,
     FLOP_DIRECT_MODEL: model,
     FLOP_DIRECT_ENDPOINT: endpoint,
     FLOP_DIRECT_MAX_FLOP: maxFlop,
+    ...(choice === 'new' ? { FLOP_DIRECT_AUTH_TOKEN_ENV: '' } : {}),
     ...(authTokenEnv ? { FLOP_DIRECT_AUTH_TOKEN_ENV: authTokenEnv } : {}),
   };
+}
+
+function validateDirectEscrow(value: string): string | undefined {
+  return /^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value) && Number(value) > 0 && Number(value) <= 100
+    ? undefined
+    : 'Enter a decimal amount greater than 0 and no more than 100 FLOP.';
 }
 
 function validateDirectEndpoint(value: string): string | undefined {

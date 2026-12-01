@@ -18,10 +18,11 @@ const schema = z.object({
   FLOP_GATEWAY_CREDENTIAL_PATH: optionalText,
   FLOP_INFERENCE_ROUTE: z.enum(['gateway', 'miner']).default('gateway'),
   FLOP_GATEWAY_MAX_COST: z.coerce.number().positive().max(100).default(0.25),
+  FLOP_AUTO_INFER_ENABLED: z.enum(['true', 'false']).default('false').transform((value) => value === 'true'),
   FLOP_DIRECT_MINER_SS58: optionalText,
   FLOP_DIRECT_MODEL: optionalText,
   FLOP_DIRECT_ENDPOINT: optionalUrl,
-  FLOP_DIRECT_MAX_FLOP: z.string().regex(/^(?:0|[1-9]\d*)(?:\.\d+)?$/).default('0.01'),
+  FLOP_DIRECT_MAX_FLOP: z.string().regex(/^(?:0|[1-9]\d*)(?:\.\d+)?$/).default('3.5'),
   FLOP_DIRECT_AUTH_TOKEN_ENV: optionalText,
 });
 

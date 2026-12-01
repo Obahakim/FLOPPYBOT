@@ -6,6 +6,8 @@ import { config } from './config.js';
 import { inspectAgentIdentity } from './did.js';
 import { accountBalance, directMinerConfiguration, hasKeystore, networkStatus, requestFaucet, runDirectMinerInference, runGatewayInference, walletAddress, type GatewayNetwork } from './flop.js';
 import { inferenceStats, recordInferenceFinished, recordInferenceStarted } from './usage.js';
+import { getTodaySchedule, lagosDateKey, nextLagosMorning, randomPrompt, saveTodaySchedule, type AutoInferenceDay } from './auto-infer-scheduler.js';
+import { pickTestnetMiner, savePickedTestnetMiner } from './miner-picker.js';
 
 const bot = new Bot(config.TELEGRAM_BOT_TOKEN);
 let paused = false;
@@ -18,6 +20,11 @@ let inferenceNetwork: GatewayNetwork = 'testnet';
 let inferenceRoute: 'gateway' | 'miner' = config.FLOP_INFERENCE_ROUTE;
 let pendingDirectRequest: { id: string; prompt: string; network: GatewayNetwork } | undefined;
 let setupComplete = false;
+let autoInferenceTimer: NodeJS.Timeout | undefined;
+let autoInferenceRunning = false;
+let minerPickerBusy = false;
+const dailyAutoEscrowCap = 17_500_000_000_000_000_000n;
+const autoSessionFeeReserve = 20_000_000_000_000_000n;
 
 bot.use(async (ctx, next) => {
   if (ctx.from?.id !== config.TELEGRAM_OWNER_ID || ctx.chat?.type !== 'private') return;
@@ -34,6 +41,7 @@ bot.use(async (ctx, next) => {
 });
 
 bot.command('start', async (ctx) => {
+  clearAutoInferenceTimer();
   setupComplete = false;
   await ctx.reply(`Choose FLOPPY's active network. Current selection: ${inferenceNetwork}. This controls inference, faucet, balance, and status.`, {
     reply_markup: new InlineKeyboard()
@@ -52,9 +60,11 @@ bot.command('help', async (ctx) => {
     '/stats — show inference request counts',
     '/pause — disable inference actions',
     '/resume — enable inference actions',
-    '/infer <prompt> — request inference through the selected gateway',
+    '/infer <prompt> — request inference through the selected route',
+    `Daily automatic Testnet inference: ${config.FLOP_AUTO_INFER_ENABLED ? 'enabled when Direct Miner is selected' : 'disabled'}.`,
     '/network [testnet|devnet] — select the active network',
     '/route [gateway|miner] — select gateway or direct miner inference',
+    '/miner [new] — keep the saved miner or pick a new Testnet miner',
     `Per-request gateway cost ceiling: ${config.FLOP_GATEWAY_MAX_COST} FLOP.`,
     'Only the configured Telegram owner can use this bot.',
   ].join('\n'));
@@ -74,6 +84,7 @@ bot.command('network', async (ctx) => {
   }
   inferenceNetwork = requested;
   await ctx.reply(`FLOPPY switched to ${inferenceNetwork}; inference route remains ${inferenceRoute}.`);
+  void armAutoInference();
 });
 
 bot.callbackQuery(/^network:set:(testnet|devnet)$/, async (ctx) => {
@@ -84,6 +95,8 @@ bot.callbackQuery(/^network:set:(testnet|devnet)$/, async (ctx) => {
   if (!wasConfigured) {
     const chatId = ctx.chat?.id ?? ctx.from?.id;
     if (chatId) await askInferenceRoute(chatId);
+  } else {
+    void armAutoInference();
   }
 });
 
@@ -99,6 +112,237 @@ function networkLabel(): string {
   return inferenceNetwork === 'devnet' ? 'Devnet' : 'Testnet';
 }
 
+function clearAutoInferenceTimer(): void {
+  if (autoInferenceTimer) clearTimeout(autoInferenceTimer);
+  autoInferenceTimer = undefined;
+}
+
+function autoInferenceEligible(): boolean {
+  return config.FLOP_AUTO_INFER_ENABLED && setupComplete && !paused
+    && inferenceNetwork === 'testnet' && inferenceRoute === 'miner';
+}
+
+async function armAutoInference(announce = false): Promise<void> {
+  clearAutoInferenceTimer();
+  if (!autoInferenceEligible() || autoInferenceRunning) return;
+
+  let schedule: AutoInferenceDay;
+  try {
+    schedule = await getTodaySchedule();
+  } catch (error) {
+    await notifyAutoInference(`Automatic inference stopped: ${message(error)}`);
+    return;
+  }
+  if (schedule.stopped) return;
+
+  if (schedule.jobs.some((job) => job.status === 'running')) {
+    schedule.stopped = true;
+    schedule.stoppedReason = 'unresolved';
+    for (const job of schedule.jobs) if (job.status === 'pending') job.status = 'skipped';
+    await saveTodaySchedule(schedule);
+    await notifyAutoInference('A scheduled session was interrupted by a bot restart and may have reached the chain. It was not resubmitted. Automatic inference stopped for today; inspect the wallet and channel before retrying manually.');
+    return;
+  }
+
+  const now = Date.now();
+  let skippedMissedJobs = 0;
+  for (const job of schedule.jobs) {
+    if (job.status === 'pending' && Date.parse(job.at) <= now) {
+      job.status = 'skipped';
+      skippedMissedJobs += 1;
+    }
+  }
+  if (skippedMissedJobs > 0) await saveTodaySchedule(schedule);
+
+  const nextJobIndex = schedule.jobs.findIndex((job) => job.status === 'pending');
+  if (nextJobIndex < 0) {
+    if (announce) await notifyAutoInference('No automatic inference slots remain today. A new 3–5 run schedule will start tomorrow between 08:00 and 22:00 Africa/Lagos.');
+    const nextRun = nextLagosMorning();
+    autoInferenceTimer = setTimeout(() => { void armAutoInference(); }, Math.max(1000, nextRun.getTime() - Date.now()));
+    autoInferenceTimer.unref();
+    return;
+  }
+
+  if (announce) {
+    const times = schedule.jobs.filter((job) => job.status === 'pending')
+      .map((job) => new Date(job.at).toLocaleTimeString('en-GB', { timeZone: 'Africa/Lagos', hour: '2-digit', minute: '2-digit' }));
+    await notifyAutoInference(`Daily automatic Testnet wallet inference is enabled. ${times.length} random run(s) remain today at ${times.join(', ')} Africa/Lagos. Daily escrow cap: 17.5 FLOP plus fees; each run needs at least 3.5 FLOP.`);
+  }
+
+  const delay = Date.parse(schedule.jobs[nextJobIndex]!.at) - Date.now();
+  autoInferenceTimer = setTimeout(() => { void runScheduledAutoInference(nextJobIndex); }, Math.max(1000, delay));
+  autoInferenceTimer.unref();
+}
+
+async function runScheduledAutoInference(jobIndex: number): Promise<void> {
+  autoInferenceTimer = undefined;
+  if (minerPickerBusy && autoInferenceEligible()) {
+    autoInferenceTimer = setTimeout(() => { void runScheduledAutoInference(jobIndex); }, 5_000);
+    autoInferenceTimer.unref();
+    return;
+  }
+  if (!autoInferenceEligible() || busy || faucetBusy || pendingDirectRequest || pendingFaucetId || pendingFaucetRetry) {
+    if (autoInferenceEligible()) {
+      try {
+        const schedule = await getTodaySchedule();
+        const job = schedule.jobs[jobIndex];
+        if (job?.status === 'pending') {
+          job.status = 'skipped';
+          await saveTodaySchedule(schedule);
+          await notifyAutoInference('A scheduled inference was skipped because FLOPPY was busy with another request. Later scheduled runs remain queued.');
+        }
+      } catch (error) {
+        await notifyAutoInference(`Automatic inference stopped: ${message(error)}`);
+      }
+      await armAutoInference();
+    }
+    return;
+  }
+
+  let schedule: AutoInferenceDay;
+  try {
+    schedule = await getTodaySchedule();
+  } catch (error) {
+    await notifyAutoInference(`Automatic inference stopped: ${message(error)}`);
+    return;
+  }
+  const job = schedule.jobs[jobIndex];
+  if (schedule.stopped || schedule.date !== lagosDateKey() || job?.status !== 'pending') {
+    await armAutoInference();
+    return;
+  }
+  if (Date.parse(job.at) > Date.now()) {
+    await armAutoInference();
+    return;
+  }
+
+  let direct;
+  let escrowRaw: bigint;
+  let address: string;
+  let balance: Awaited<ReturnType<typeof accountBalance>>;
+  try {
+    direct = directMinerConfiguration();
+    escrowRaw = flopToRaw(direct.maxFlop);
+    if (schedule.spentRaw && BigInt(schedule.spentRaw) + escrowRaw > dailyAutoEscrowCap) {
+      schedule.stopped = true;
+      schedule.stoppedReason = 'daily_cap';
+      job.status = 'skipped';
+      await saveTodaySchedule(schedule);
+      await notifyAutoInference(`Automatic inference stopped for today: the remaining daily escrow budget is below the configured ${direct.maxFlop} FLOP session amount. Daily escrow cap is 17.5 FLOP.`);
+      return;
+    }
+    if (escrowRaw < 3_500_000_000_000_000_000n) {
+      schedule.stopped = true;
+      schedule.stoppedReason = 'configuration';
+      job.status = 'skipped';
+      await saveTodaySchedule(schedule);
+      await notifyAutoInference(`Automatic inference stopped for today: configured escrow is ${direct.maxFlop} FLOP, below the 3.5 FLOP minimum requested for scheduled Testnet sessions. Update FLOP_DIRECT_MAX_FLOP to at least 3.5.`);
+      return;
+    }
+    address = await walletAddress();
+    balance = await accountBalance(address, 'testnet');
+  } catch (error) {
+    schedule.stopped = true;
+    schedule.stoppedReason = 'balance_check_failed';
+    job.status = 'skipped';
+    await saveTodaySchedule(schedule);
+    await notifyAutoInference(`Automatic inference stopped for today because wallet or miner checks failed: ${message(error)}`);
+    return;
+  }
+
+  const freeRaw = BigInt(balance.free);
+  const requiredRaw = escrowRaw + autoSessionFeeReserve;
+  if (freeRaw < requiredRaw) {
+    schedule.stopped = true;
+    schedule.stoppedReason = 'low_balance';
+    job.status = 'skipped';
+    await saveTodaySchedule(schedule);
+    await notifyAutoInference(`Automatic inference stopped for today: wallet free balance is ${rawToFlop(freeRaw)} FLOP; this session needs ${direct.maxFlop} FLOP escrow plus about 0.02 FLOP for network fees. Fund the wallet, then use /resume to continue remaining slots.`);
+    return;
+  }
+
+  // Reserve the day's budget before starting. A crash or unknown result must not
+  // cause the same paid session slot to be submitted twice after restart.
+  schedule.spentRaw = (BigInt(schedule.spentRaw) + escrowRaw).toString();
+  job.status = 'running';
+  try {
+    await saveTodaySchedule(schedule);
+  } catch (error) {
+    await notifyAutoInference(`Automatic inference stopped because its anti-duplicate schedule could not be saved: ${message(error)}`);
+    return;
+  }
+  autoInferenceRunning = true;
+  busy = true;
+  let activityId: string | undefined;
+  let outcome: 'settled' | 'pending' | 'failed' = 'failed';
+  let failure: string | undefined;
+  let channel: string | undefined;
+  let settleTx: string | undefined;
+  const prompt = randomPrompt();
+  try {
+    activityId = await recordInferenceStarted('direct-miner-auto', direct.model);
+    await notifyAutoInference(`Scheduled wallet inference starting on Testnet. Miner: ${direct.miner}. Escrow: ${direct.maxFlop} FLOP plus fees. Prompt: ${prompt}`);
+    const result = await runDirectMinerInference(prompt, 'testnet');
+    channel = result.channel;
+    settleTx = result.settle_tx;
+    outcome = settleTx ? 'settled' : 'pending';
+    if (outcome === 'pending') {
+      schedule.stopped = true;
+      schedule.stoppedReason = 'unresolved';
+    }
+    await notifyAutoInference(`Scheduled inference ${outcome === 'settled' ? 'settled' : 'has an unresolved settlement; no retry will be submitted'} on Testnet.\n${result.reply?.slice(0, 1800) ?? 'No reply text returned.'}\nMiner: ${result.miner ?? direct.miner}${channel ? `\nChannel: ${channel}` : ''}${settleTx ? `\nSettlement: ${settleTx}` : ''}${outcome === 'pending' ? '\nAutomatic inference is stopped for today. Inspect the channel before retrying.' : ''}`);
+  } catch (error) {
+    failure = message(error);
+    if (/\bchannel\b\s*:?\s*0x[0-9a-f]{16,}/i.test(failure) || /outcome (?:is )?unknown|unconfirmed|inspect finalized channel/i.test(failure)) {
+      outcome = 'pending';
+      schedule.stopped = true;
+      schedule.stoppedReason = 'unresolved';
+    }
+    await notifyAutoInference(`Scheduled wallet inference ${outcome === 'pending' ? 'may be unresolved; it will not be retried' : 'failed'}: ${failure}${outcome === 'pending' ? '\nAutomatic inference is stopped for today. Inspect the channel before retrying.' : ''}`);
+  } finally {
+    if (activityId) {
+      try {
+        await recordInferenceFinished(activityId, { status: outcome, channel, settleTx, error: failure });
+      } catch (error) {
+        console.error('Could not persist automatic inference stats:', message(error));
+      }
+    }
+    job.status = 'finished';
+    try {
+      await saveTodaySchedule(schedule);
+    } catch (error) {
+      schedule.stopped = true;
+      console.error('Could not persist automatic inference schedule:', message(error));
+    }
+    busy = false;
+    autoInferenceRunning = false;
+  }
+  await armAutoInference();
+}
+
+async function notifyAutoInference(text: string): Promise<void> {
+  try {
+    await bot.api.sendMessage(config.TELEGRAM_OWNER_ID, text.slice(0, 3900));
+  } catch (error) {
+    console.error(`Could not report automatic inference to Telegram: ${message(error)}`);
+  }
+}
+
+function flopToRaw(value: string): bigint {
+  const [whole, fraction = ''] = value.split('.');
+  if (fraction.length > 18 || !/^\d+$/.test(whole ?? '') || !/^\d*$/.test(fraction)) {
+    throw new Error('Configured direct escrow is not a valid FLOP amount.');
+  }
+  return BigInt(whole!) * 10n ** 18n + BigInt((fraction + '0'.repeat(18)).slice(0, 18) || '0');
+}
+
+function rawToFlop(raw: bigint): string {
+  const scale = 10n ** 18n;
+  const whole = raw / scale;
+  const fraction = (raw % scale).toString().padStart(18, '0').replace(/0+$/, '');
+  return fraction ? `${whole}.${fraction}` : whole.toString();
+}
+
 bot.command('route', async (ctx) => {
   const requested = ctx.match.trim().toLowerCase();
   if (!requested) {
@@ -111,6 +355,7 @@ bot.command('route', async (ctx) => {
   if (requested !== 'gateway' && requested !== 'miner') return ctx.reply('Usage: /route gateway or /route miner');
   inferenceRoute = requested;
   await ctx.reply(`Inference route set to ${inferenceRoute}.`);
+  void armAutoInference();
 });
 
 bot.callbackQuery(/^route:set:(gateway|miner)$/, async (ctx) => {
@@ -118,16 +363,112 @@ bot.callbackQuery(/^route:set:(gateway|miner)$/, async (ctx) => {
   setupComplete = true;
   await ctx.answerCallbackQuery({ text: `Route set to ${inferenceRoute}.` });
   await ctx.editMessageText(`Inference route set to ${inferenceRoute === 'gateway' ? `${inferenceNetwork} gateway` : 'Direct Miner'}. Network commands use ${inferenceNetwork}.`);
+  void armAutoInference(true);
 });
+
+bot.command('miner', async (ctx) => {
+  const requested = ctx.match.trim().toLowerCase();
+  if (inferenceNetwork !== 'testnet') return ctx.reply('The miner picker is Testnet-only. Switch to Testnet before selecting a new miner.');
+  if (inferenceRoute !== 'miner') return ctx.reply('Choose Direct Miner with /route miner before changing the miner.');
+  if (minerPickerBusy) return ctx.reply('A miner selection is already in progress.');
+  if (busy || pendingDirectRequest) return ctx.reply('Wait for the current inference request to finish before changing miners.');
+  if (requested === 'new') {
+    await ctx.reply('Fetching an available Testnet miner…');
+    return chooseNewTelegramMiner(ctx.chat.id);
+  }
+  if (requested && requested !== 'configured') return ctx.reply('Usage: /miner or /miner new');
+
+  let current;
+  try {
+    current = directMinerConfiguration();
+  } catch {
+    current = undefined;
+  }
+  const savedDescription = current
+    ? `Current miner: ${current.miner}\nModel: ${current.model}\nEndpoint: ${current.endpoint}\nEscrow: ${current.maxFlop} FLOP.`
+    : 'No complete miner is currently configured.';
+  await ctx.reply(`${savedDescription}\nChoose whether to keep it or fetch a new available Testnet miner.`, {
+    reply_markup: new InlineKeyboard()
+      .text('Keep configured miner', 'miner:pick:keep')
+      .text('Pick new miner', 'miner:pick:new'),
+  });
+});
+
+bot.callbackQuery(/^miner:pick:keep$/, async (ctx) => {
+  await ctx.answerCallbackQuery({ text: 'Keeping the configured miner.' });
+  await ctx.editMessageText('Keeping the configured Direct Miner.');
+});
+
+bot.callbackQuery(/^miner:pick:new$/, async (ctx) => {
+  if (inferenceNetwork !== 'testnet' || inferenceRoute !== 'miner') {
+    await ctx.answerCallbackQuery({ text: 'Select Testnet and Direct Miner first.', show_alert: true });
+    return;
+  }
+  if (minerPickerBusy) {
+    await ctx.answerCallbackQuery({ text: 'A miner selection is already in progress.', show_alert: true });
+    return;
+  }
+  if (busy || pendingDirectRequest) {
+    await ctx.answerCallbackQuery({ text: 'Wait for the current inference request to finish.', show_alert: true });
+    return;
+  }
+  await ctx.answerCallbackQuery({ text: 'Fetching an available Testnet miner.' });
+  await ctx.editMessageText('Fetching a new miner from the Testnet picker…');
+  await chooseNewTelegramMiner(ctx.chat?.id ?? config.TELEGRAM_OWNER_ID);
+});
+
+async function chooseNewTelegramMiner(chatId: number): Promise<void> {
+  if (minerPickerBusy || busy || pendingDirectRequest) {
+    await bot.api.sendMessage(chatId, 'Wait for the current inference or miner selection to finish first.');
+    return;
+  }
+  minerPickerBusy = true;
+  try {
+    const miner = await pickTestnetMiner();
+    if (inferenceNetwork !== 'testnet' || inferenceRoute !== 'miner') {
+      throw new Error('Network or route changed during selection. Choose Testnet and Direct Miner, then try again.');
+    }
+    await savePickedTestnetMiner(miner);
+    config.FLOP_DIRECT_MINER_SS58 = miner.miner;
+    config.FLOP_DIRECT_MODEL = miner.model;
+    config.FLOP_DIRECT_ENDPOINT = miner.endpoint;
+    config.FLOP_DIRECT_MAX_FLOP = miner.maxFlop;
+    config.FLOP_DIRECT_AUTH_TOKEN_ENV = undefined;
+    await bot.api.sendMessage(chatId, `New Testnet miner saved to .env and selected for this bot run.\nMiner: ${miner.miner}\nModel: ${miner.model}\nEndpoint: ${miner.endpoint}\nEscrow: ${miner.maxFlop} FLOP.\nDaily automation will use it for future scheduled sessions. Confirm your wallet has enough funds before the next run.`);
+    await armAutoInference(true);
+  } catch (error) {
+    await bot.api.sendMessage(chatId, `Could not select a new Testnet miner: ${message(error)}`);
+  } finally {
+    minerPickerBusy = false;
+  }
+}
 
 bot.command('pause', async (ctx) => {
   paused = true;
+  clearAutoInferenceTimer();
   await ctx.reply('Paused. Inference requests are disabled.');
 });
 
 bot.command('resume', async (ctx) => {
   paused = false;
-  await ctx.reply(`Resumed. Inference requests are enabled on FLOP ${inferenceNetwork}.`);
+  let autoStatus = '';
+  if (config.FLOP_AUTO_INFER_ENABLED && setupComplete && inferenceNetwork === 'testnet' && inferenceRoute === 'miner') {
+    try {
+      const schedule = await getTodaySchedule();
+      if (schedule.stoppedReason === 'low_balance' || schedule.stoppedReason === 'balance_check_failed') {
+        schedule.stopped = false;
+        delete schedule.stoppedReason;
+        await saveTodaySchedule(schedule);
+        autoStatus = ' Daily automatic inference is re-armed for its remaining time slots.';
+      } else if (schedule.stopped) {
+        autoStatus = ' The automatic schedule remains stopped for today because its previous outcome or limit needs attention.';
+      }
+    } catch (error) {
+      autoStatus = ` Automatic inference could not resume: ${message(error)}`;
+    }
+  }
+  await ctx.reply(`Resumed. Inference requests are enabled on FLOP ${inferenceNetwork}.${autoStatus}`);
+  void armAutoInference();
 });
 
 bot.command('status', async (ctx) => {

@@ -37,7 +37,7 @@ npm run setup
 
 On macOS or Linux, use `cp .env.example .env` instead of `Copy-Item`.
 
-Setup asks whether the user intends to use Gateway or Direct Miner, then asks for the Telegram token, numeric owner ID, and a password for the encrypted wallet keystore. It creates or reuses a local agent identity. The chosen route is saved as the startup default; `/start` still asks the user to choose a network and route for the current run. Gateway setup offers CLI enrollment, an existing Testnet credential file, or skip. Enrollment may currently be unavailable under FLOP's issuer policy; if so, setup continues and the user can skip gateway access. Direct Miner setup collects the miner SS58 address, exact model slug, reachable endpoint, and escrow amount; it does not request a gateway credential.
+Setup asks whether the user intends to use Gateway or Direct Miner, then asks for the Telegram token, numeric owner ID, and a password for the encrypted wallet keystore. It creates or reuses a local agent identity. The chosen route is saved as the startup default; `/start` still asks the user to choose a network and route for the current run. Gateway setup offers CLI enrollment, an existing Testnet credential file, or skip. Enrollment may currently be unavailable under FLOP's issuer policy; if so, setup continues and the user can skip gateway access. Direct Miner setup asks whether to reuse the miner saved in `.env` or request a new Testnet selection from the independent FLOP Testnet miner picker. A new selection uses Qwen3-8B and a 3.5 FLOP target escrow; the picker may return a higher amount based on availability. The selected miner address, model, endpoint, and escrow are saved to `.env`. Setup also asks whether to enable daily automatic wallet inference; it is off by default. This route does not request a gateway credential.
 
 The `.env` file and `.data` directory contain private, machine-specific configuration and wallet files. They are Git-ignored. Do not commit or share them. Each person cloning the repository must create their own local files.
 
@@ -54,16 +54,24 @@ On Windows, forward slashes work in dotenv paths. Devnet defaults to `~/.flop/de
 
 ## Configure a Direct Miner
 
-Direct Miner needs the miner's public SS58 account, the exact admitted model slug, and a session endpoint reachable from this computer. Add values to `.env`:
+Direct Miner needs the miner's public SS58 account, the exact admitted model slug, and a session endpoint reachable from this computer. `npm run setup` can fetch a currently available Testnet miner, or you can add operator-supplied values to `.env`:
 
 ```dotenv
 FLOP_DIRECT_MINER_SS58=miner-ss58-address
 FLOP_DIRECT_MODEL=exact/registered-model-slug
 FLOP_DIRECT_ENDPOINT=https://miner.example.com
-FLOP_DIRECT_MAX_FLOP=0.01
+FLOP_DIRECT_MAX_FLOP=3.5
 ```
 
-Set the endpoint to the miner's published HTTPS URL, or `http://127.0.0.1:8645` when FLOPPY runs on the miner host. Some older miner endpoints may require a bearer token; store it in a private environment variable and set `FLOP_DIRECT_AUTH_TOKEN_ENV` to that variable's name. Do not put the bearer value in this README or commit it.
+Set the endpoint to the miner's published HTTPS URL, or `http://127.0.0.1:8645` when FLOPPY runs on the miner host. Escrow minimums vary by miner and session path; 3.5 FLOP is the normal minimum in the current Testnet list. Some older miner endpoints may require a bearer token; store it in a private environment variable and set `FLOP_DIRECT_AUTH_TOKEN_ENV` to that variable's name. Do not put the bearer value in this README or commit it.
+
+The automatic Testnet selection comes from the independent [FLOP Testnet miner list](https://github.com/Tayadesu/flop-testnet-miners), not FLOP Labs. During setup choose `miner` then `new`, or after `/start` choose Testnet and Direct Miner and send `/miner new` in Telegram. The picker result is saved to `.env` and applied immediately for the current bot process. Confirm the returned escrow and wallet balance before spending.
+
+## Daily automatic inference
+
+When enabled with `FLOP_AUTO_INFER_ENABLED=true`, FLOPPY schedules a random 3–5 prompts per Africa/Lagos calendar day between 08:00 and 22:00. It runs only after `/start` and the **Testnet → Direct Miner** route has been selected. It uses the configured miner and wallet, sends the owner each result, and persists the schedule under `.data` to avoid replaying a paid session after a restart. Missed time slots are skipped. `/pause` suspends future runs; `/resume` re-arms them.
+
+The daily escrow cap is 17.5 FLOP, plus transaction fees. A session needs at least 3.5 FLOP escrow. Before each run, FLOPPY checks the free wallet balance and keeps an additional approximate 0.02 FLOP fee reserve. If funds are too low, it stops the day's schedule and reports the balance in Telegram; fund the wallet and use `/resume` to continue any remaining slots. An unresolved session is never automatically resubmitted. The owner can switch miners with `/miner new`; scheduled requests use the newly selected miner.
 
 **Direct sessions spend from the selected network wallet.** Each `/infer` request asks for confirmation and displays the configured escrow first. A cooperative close pays the miner the full escrow; unused escrow is not refunded, and chain transaction fees are additional. Choose `FLOP_DIRECT_MAX_FLOP` carefully. The chain and miner may require a larger minimum than the example. Check the wallet balance and miner readiness before submitting. FLOP's [specific-miner guide](https://docs.flop.network/docs/send-to-specific-miner) describes the current requirements and recovery steps.
 
@@ -82,7 +90,8 @@ For a production-style compiled launch, run `npm run build` followed by `npm sta
 - `/start` — choose the active network, then choose its inference route.
 - `/network [testnet|devnet]` — change the active network while keeping the current inference route.
 - `/route [gateway|miner]` — change the inference route.
-- `/infer <prompt>` — use the selected route. Direct Miner requests require a separate spend confirmation.
+- `/miner [new]` — keep the current miner or pick a new Testnet miner.
+- `/infer <prompt>` — use the selected route. Manual Direct Miner requests require a separate spend confirmation; scheduled automatic requests do not prompt for confirmation.
 - `/faucet` — request funds on the selected network. The bot asks before signing locally.
 - `/balance` — read the wallet balance on the selected network.
 - `/status` — show CLI status for the selected network.
