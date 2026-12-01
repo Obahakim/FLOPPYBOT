@@ -8,6 +8,7 @@ const schema = z.object({
   TELEGRAM_BOT_TOKEN: z.string().min(1),
   TELEGRAM_OWNER_ID: z.coerce.number().int().positive(),
   FLOP_CLI_ENTRY: z.string().default('node_modules/@flop-labs/cli/dist/cli.js'),
+  FLOP_RPC_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(120_000).default(30_000),
   FLOP_KEYSTORE_PATH: z.string().min(1),
   FLOP_DID_KEYSTORE_PATH: optionalText,
   FLOP_DID: z.preprocess((value) => value === '' ? undefined : value, z.string().startsWith('did:key:').optional()),

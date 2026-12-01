@@ -32,6 +32,7 @@ async function main(): Promise<void> {
     const value = process.env[name] ?? saved[name];
     return value?.trim() || undefined;
   };
+  process.env.FLOP_RPC_TIMEOUT_MS = current('FLOP_RPC_TIMEOUT_MS') ?? '30000';
 
   const inferenceRoute = await askChoice(
     'Inference route',
@@ -526,7 +527,7 @@ async function runCli(
 ): Promise<{ stdout: string; stderr: string }> {
   const entry = resolve(cliEntry);
   try {
-    return await execFileAsync(process.execPath, [entry, ...args], {
+    return await execFileAsync(process.execPath, [entry, '--rpc-timeout', process.env.FLOP_RPC_TIMEOUT_MS ?? '30000', ...args], {
       env: { ...process.env, ...(password ? { FLOP_KEY_PASSWORD: password } : {}) },
       windowsHide: true,
       timeout,

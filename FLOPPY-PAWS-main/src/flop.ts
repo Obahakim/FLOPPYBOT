@@ -10,12 +10,20 @@ import { config } from './config.js';
 const execFileAsync = promisify(execFile);
 export type GatewayNetwork = 'testnet' | 'devnet';
 
-async function execute(args: string[], timeout = 30_000): Promise<{ stdout: string; stderr: string }> {
-  const { stdout, stderr } = await execFileAsync(process.execPath, [resolve(config.FLOP_CLI_ENTRY), ...args], {
+async function execute(args: string[], timeout = 120_000): Promise<{ stdout: string; stderr: string }> {
+  const { stdout, stderr } = await execFileAsync(process.execPath, [
+    resolve(config.FLOP_CLI_ENTRY),
+    '--rpc-timeout', String(config.FLOP_RPC_TIMEOUT_MS),
+    ...args,
+  ], {
     timeout,
     windowsHide: true,
     maxBuffer: 1024 * 1024,
-    env: { ...process.env, FLOP_KEY_PASSWORD: config.FLOP_KEY_PASSWORD },
+    env: {
+      ...process.env,
+      FLOP_KEY_PASSWORD: config.FLOP_KEY_PASSWORD,
+      FLOP_RPC_TIMEOUT_MS: String(config.FLOP_RPC_TIMEOUT_MS),
+    },
   });
   return { stdout: stdout.trim(), stderr: stderr.trim() };
 }
@@ -54,14 +62,14 @@ export async function requestFaucet(address: string, network: GatewayNetwork, no
     '--password-env', 'FLOP_KEY_PASSWORD',
     'faucet', 'request', address,
     ...(nonce ? ['--nonce', nonce] : []),
-  ], 120_000);
+  ], 180_000);
 }
 
 export async function accountBalance(address: string, network: GatewayNetwork): Promise<{ source: 'rpc'; free: string; reserved: string }> {
   try {
     // Allow the CLI's bounded RPC connection attempts to finish and return its
     // structured error instead of having the parent kill it at the same time.
-    const balance = await runJson<{ free: string; reserved: string }>(['--network', network, 'balance', address], 60_000);
+    const balance = await runJson<{ free: string; reserved: string }>(['--network', network, 'balance', address], 120_000);
     return { source: 'rpc', ...balance };
   } catch (rpcError) {
     const rpcMessage = rpcError instanceof Error ? rpcError.message : 'RPC query failed';

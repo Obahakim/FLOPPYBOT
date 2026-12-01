@@ -17,6 +17,7 @@ The Direct Miner route does not use a gateway credential. It requires a funded w
 - For Direct Miner: a reachable miner SS58 address, exact model slug, and session endpoint
 
 The FLOP CLI and client are installed from the versions pinned in `package-lock.json`.
+The bot gives FLOP RPC connections a 30-second bound by default (`FLOP_RPC_TIMEOUT_MS=30000`); increase this in `.env` if your connection is slow, up to `120000` milliseconds.
 
 ## Telegram credentials
 
