@@ -5,10 +5,9 @@ import { join } from 'node:path';
 import { config } from './config.js';
 import { discoverTestnetBrokerModels, runTestnetBrokerInference } from './broker.js';
 import { inspectAgentIdentity } from './did.js';
-import { accountBalance, hasKeystore, networkStatus, requestFaucet, runDirectMinerInference, selectTestnetMiner, walletAddress, type GatewayNetwork } from './flop.js';
+import { accountBalance, hasKeystore, networkStatus, quoteDirectMinerOpenFee, requestFaucet, runDirectMinerInference, selectTestnetMiner, walletAddress, type FeeQuotedTestnetMiner, type GatewayNetwork } from './flop.js';
 import { inferenceStats, recordInferenceFinished, recordInferenceStarted } from './usage.js';
 import { getTodaySchedule, lagosDateKey, nextLagosMorning, randomPrompt, saveTodaySchedule, type AutoInferenceDay } from './auto-infer-scheduler.js';
-import type { PickedTestnetMiner } from './miner-picker.js';
 
 const bot = new Bot(config.TELEGRAM_BOT_TOKEN);
 let paused = false;
@@ -19,12 +18,14 @@ let pendingFaucetNetwork: GatewayNetwork | undefined;
 let pendingFaucetRetry: { id: string; address: string; nonce: string; chatId: number; network: GatewayNetwork; attempts: number; mode: 'unknown' | 'refused'; delaySeconds: number; timer: NodeJS.Timeout } | undefined;
 let inferenceNetwork: GatewayNetwork = 'testnet';
 let inferenceRoute: 'free' | 'paid' = config.FLOP_INFERENCE_ROUTE;
-let pendingDirectRequest: { id: string; prompt: string; miner: PickedTestnetMiner } | undefined;
+let pendingDirectRequest: { id: string; prompt: string; miner: FeeQuotedTestnetMiner } | undefined;
 let setupComplete = false;
 let autoInferenceTimer: NodeJS.Timeout | undefined;
 let autoInferenceRunning = false;
 const dailyAutoEscrowCap = 17_500_000_000_000_000_000n;
-const autoSessionFeeReserve = 20_000_000_000_000_000n;
+const paidFeeSafetyMarginPercent = 25n;
+const paidFeeSafetyMarginDivisor = 100n;
+const paidFeeExtraReserve = 20_000_000_000_000_000n;
 
 bot.use(async (ctx, next) => {
   if (ctx.from?.id !== config.TELEGRAM_OWNER_ID || ctx.chat?.type !== 'private') return;
@@ -207,12 +208,12 @@ async function runScheduledAutoInference(jobIndex: number): Promise<void> {
   }
 
   busy = true;
-  let miner: PickedTestnetMiner;
+  let miner: FeeQuotedTestnetMiner;
   let escrowRaw: bigint;
   let address: string;
   let balance: Awaited<ReturnType<typeof accountBalance>>;
   try {
-    miner = await selectTestnetMiner(config.FLOP_DIRECT_MAX_FLOP);
+    miner = await selectTestnetMiner(config.FLOP_DIRECT_MAX_FLOP, 'configured-target');
     escrowRaw = flopToRaw(miner.maxFlop);
     if (schedule.spentRaw && BigInt(schedule.spentRaw) + escrowRaw > dailyAutoEscrowCap) {
       schedule.stopped = true;
@@ -245,13 +246,14 @@ async function runScheduledAutoInference(jobIndex: number): Promise<void> {
   }
 
   const freeRaw = BigInt(balance.free);
-  const requiredRaw = escrowRaw + autoSessionFeeReserve;
+  const feeEstimateRaw = BigInt(miner.estimatedOpenFeeRaw);
+  const requiredRaw = requiredPaidBalance(escrowRaw, feeEstimateRaw);
   if (freeRaw < requiredRaw) {
     schedule.stopped = true;
     schedule.stoppedReason = 'low_balance';
     job.status = 'skipped';
     await saveTodaySchedule(schedule);
-    await notifyAutoInference(`Automatic inference stopped for today: wallet free balance is ${rawToFlop(freeRaw)} FLOP; this session needs ${miner.maxFlop} FLOP escrow plus about 0.02 FLOP for network fees. Fund the wallet, then use /resume to continue remaining slots.`);
+    await notifyAutoInference(`Automatic inference stopped for today: wallet free balance is ${rawToFlop(freeRaw)} FLOP; this session needs ${miner.maxFlop} FLOP escrow plus a live network-fee estimate of ${rawToFlop(feeEstimateRaw)} FLOP and a 25% safety margin. Fund the wallet, then use /resume to continue remaining slots.`);
     busy = false;
     return;
   }
@@ -336,6 +338,37 @@ function rawToFlop(raw: bigint): string {
   const whole = raw / scale;
   const fraction = (raw % scale).toString().padStart(18, '0').replace(/0+$/, '');
   return fraction ? `${whole}.${fraction}` : whole.toString();
+}
+
+async function paidInferenceBalance(miner: FeeQuotedTestnetMiner): Promise<{ freeRaw: bigint; requiredRaw: bigint }> {
+  const address = await walletAddress();
+  const balance = await accountBalance(address, 'testnet');
+  return {
+    freeRaw: BigInt(balance.free),
+    requiredRaw: requiredPaidBalance(flopToRaw(miner.maxFlop), BigInt(miner.estimatedOpenFeeRaw)),
+  };
+}
+
+function requiredPaidBalance(escrowRaw: bigint, feeEstimateRaw: bigint): bigint {
+  const marginRaw = (feeEstimateRaw * paidFeeSafetyMarginPercent + paidFeeSafetyMarginDivisor - 1n)
+    / paidFeeSafetyMarginDivisor;
+  return escrowRaw + feeEstimateRaw + marginRaw + paidFeeExtraReserve;
+}
+
+function insufficientPaidBalanceMessage(
+  freeRaw: bigint,
+  requiredRaw: bigint,
+  escrow: string,
+  feeEstimateRaw: bigint,
+): string {
+  return `Insufficient free Testnet balance: ${rawToFlop(freeRaw)} FLOP available; this session needs ${escrow} FLOP escrow, a live network-fee estimate of ${rawToFlop(feeEstimateRaw)} FLOP, and a 25% fee safety margin (at least ${rawToFlop(requiredRaw)} FLOP total). Short by ${rawToFlop(requiredRaw - freeRaw)} FLOP. No paid request was submitted. Fund the wallet, then check /balance before retrying.`;
+}
+
+function paidSpendDescription(miner: FeeQuotedTestnetMiner): string {
+  const feeEstimateRaw = BigInt(miner.estimatedOpenFeeRaw);
+  const requiredRaw = requiredPaidBalance(flopToRaw(miner.maxFlop), feeEstimateRaw);
+  const escrowBufferRaw = flopToRaw(miner.maxFlop) - flopToRaw(miner.offerMinimumFlop);
+  return `Offer minimum: ${miner.offerMinimumFlop} FLOP; selected escrow: ${miner.maxFlop} FLOP (${rawToFlop(escrowBufferRaw)} above minimum). Live network-fee estimate: ${rawToFlop(feeEstimateRaw)} FLOP; balance check includes a 25% fee safety margin and requires ${rawToFlop(requiredRaw)} FLOP free.`;
 }
 
 bot.command('models', async (ctx) => {
@@ -701,15 +734,20 @@ bot.command('infer', async (ctx) => {
     busy = true;
     try {
       const miner = await selectTestnetMiner(config.FLOP_DIRECT_MAX_FLOP);
+      const { freeRaw, requiredRaw } = await paidInferenceBalance(miner);
+      if (freeRaw < requiredRaw) {
+        busy = false;
+        return ctx.reply(insufficientPaidBalanceMessage(freeRaw, requiredRaw, miner.maxFlop, BigInt(miner.estimatedOpenFeeRaw)));
+      }
       const id = randomUUID();
       pendingDirectRequest = { id, prompt, miner };
       return await ctx.reply(
-        `Paid Testnet inference via signed offer. ${miner.source} selected ${miner.miner} (${miner.model}). FLOPPY verified a current signed offer and a fresh readiness proof for that miner before confirmation. Escrow: ${miner.maxFlop} FLOP; a cooperative close can pay the full escrow, and chain fees are additional. Confirm spend?`,
+        `Paid Testnet inference via signed offer. ${miner.source} selected ${miner.miner} (${miner.model}). FLOPPY verified a current signed offer and a fresh readiness proof for that miner before confirmation. ${paidSpendDescription(miner)} A cooperative close can pay the full escrow. Confirm spend?`,
         { reply_markup: new InlineKeyboard().text('Confirm spend', `direct:confirm:${id}`).text('Cancel', `direct:cancel:${id}`) },
       );
     } catch (error) {
       busy = false;
-      return ctx.reply(`Could not select an eligible Testnet miner for paid inference: ${message(error)}`);
+      return ctx.reply(`Could not prepare paid Testnet inference: ${message(error)}`);
     }
   }
 
@@ -767,9 +805,21 @@ bot.callbackQuery(/^direct:confirm:(.+)$/, async (ctx) => {
   let channel: string | undefined;
   let settleTx: string | undefined;
   try {
-    activityId = await recordInferenceStarted('paid-offer', pending.miner.model);
-    await ctx.reply(`Submitting once to the selected Testnet miner ${pending.miner.miner} via signed offer. Escrow: ${pending.miner.maxFlop} FLOP plus fees.`);
-    const result = await runDirectMinerInference(pending.prompt, pending.miner);
+    const feeEstimateRaw = await quoteDirectMinerOpenFee(pending.miner);
+    const confirmedFeeRaw = BigInt(pending.miner.estimatedOpenFeeRaw);
+    if (feeEstimateRaw > confirmedFeeRaw) {
+      await ctx.reply(`The live network-fee estimate increased from ${rawToFlop(confirmedFeeRaw)} to ${rawToFlop(feeEstimateRaw)} FLOP after confirmation. No transaction was submitted. Send /infer again to review the updated spend estimate.`);
+      return;
+    }
+    const miner = { ...pending.miner, estimatedOpenFeeRaw: feeEstimateRaw.toString() };
+    const { freeRaw, requiredRaw } = await paidInferenceBalance(miner);
+    if (freeRaw < requiredRaw) {
+      await ctx.reply(insufficientPaidBalanceMessage(freeRaw, requiredRaw, miner.maxFlop, feeEstimateRaw));
+      return;
+    }
+    activityId = await recordInferenceStarted('paid-offer', miner.model);
+    await ctx.reply(`Submitting once to the selected Testnet miner ${miner.miner} via signed offer. ${paidSpendDescription(miner)}`);
+    const result = await runDirectMinerInference(pending.prompt, miner);
     channel = result.channel;
     settleTx = result.settle_tx;
     outcome = result.settle_tx ? 'settled' : 'pending';
@@ -782,8 +832,11 @@ bot.callbackQuery(/^direct:confirm:(.+)$/, async (ctx) => {
     await ctx.reply(`Paid Testnet inference${outcome === 'settled' ? ' (settlement reported)' : ' (settlement pending)'}:\n${(result.reply ?? 'The CLI returned no reply text.').slice(0, 2500)}\n\n${details}`);
   } catch (error) {
     failure = message(error);
-    if (/\bchannel\b\s*:?\s*0x[0-9a-f]{16,}/i.test(failure) || /inspect finalized channel|recovery:/i.test(failure)) outcome = 'pending';
-    await ctx.reply(`${outcome === 'pending' ? 'Paid Testnet result may be unresolved; inspect the reported channel before retrying' : 'Paid Testnet request failed'}: ${failure}`);
+    if (/\bchannel\b\s*:?\s*0x[0-9a-f]{16,}/i.test(failure)
+      || /outcome unknown|unconfirmed|reconcile finalized state|process.*(?:terminated|interrupted|killed)/i.test(failure)) outcome = 'pending';
+    await ctx.reply(activityId
+      ? `${outcome === 'pending' ? 'Paid Testnet result may be unresolved; inspect the reported channel before retrying' : 'Paid Testnet request failed'}: ${failure}`
+      : `Paid Testnet request was not submitted: ${failure}`);
   } finally {
     if (activityId) {
       try {

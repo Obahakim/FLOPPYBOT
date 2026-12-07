@@ -12,7 +12,7 @@ The free route sends OpenAI-compatible requests to `https://broker.testnet.flop.
 
 The paid route uses a local FLOP wallet and CLI 0.11.0's signed-offer path (`flop session run --via offer`). FLOPPY first checks the Testnet picker; if it is unavailable or its candidate fails preflight, FLOPPY tries ready miners from the independent FLOPMesh community feed. Before asking you to confirm a spend, it verifies a current signed offer at Testnet finality and checks the miner's fresh, chain-bound readiness proof against the registered model identity. The selected offer feed is then passed to the CLI, which requires a matching signed offer and never falls back to a force-open.
 
-The miner is selected per request and is not pinned in setup. Review the miner and escrow before confirming: cooperative close can pay the full escrow, and chain fees are additional. A missing, expired, unsuitable, or unready candidate is skipped without opening a channel. Successful responses include the serving miner, channel, verified turns, and settlement transaction when reported.
+The miner is selected per request and is not pinned in setup. Manual `/infer` uses the verified offer's minimum escrow plus a fixed 0.05 FLOP buffer, bounded by `FLOP_DIRECT_MAX_FLOP`. Before confirmation, FLOPPY quotes the matching signed-offer open call's current network fee and requires free balance for the escrow, that fee estimate, and a 25% safety margin; it re-quotes before submission and stops if the estimate rises. Testnet transaction fees can be significant and may change. A missing, expired, unsuitable, or unready candidate, unavailable fee quote, or insufficient balance is stopped before submission. Cooperative close can pay the full selected escrow. Successful responses include the serving miner, channel, verified turns, and settlement transaction when reported.
 
 **Testnet phase notice:** the official Testnet status currently describes an unscored opening with voucher earning and trading disabled. Paid and settled inference can exercise the agent's settlement path, but it does not earn voucher/airdrop credit until FLOP announces the scored phase. See the [official Testnet status](https://flop.finance/testnet/).
 
@@ -64,7 +64,7 @@ FLOP_KEY_PASSWORD=your-local-keystore-password
 FLOP_DIRECT_MAX_FLOP=3.5
 ```
 
-The setup program creates these wallet values when you choose the paid route. `FLOP_DIRECT_MAX_FLOP` is the picker request target, not a guarantee of the final escrow; review the returned amount before confirming. The wallet also supports `/faucet`, `/balance`, and `/wallet`.
+The setup program creates these wallet values when you choose the paid route. `FLOP_DIRECT_MAX_FLOP` is the maximum escrow target for manual inference; the selected escrow is the verified offer minimum plus 0.05 FLOP. Opt-in scheduled inference retains the configured target. Review the offer minimum, selected escrow, and fee estimate before confirming. The wallet also supports `/faucet`, `/balance`, and `/wallet`.
 
 ## Start the bot
 
@@ -90,13 +90,13 @@ For a production-style compiled launch, run `npm run build` followed by `npm sta
 - `/stats` — show local inference outcomes, including the free/unscored trial count.
 - `/pause` and `/resume` — pause or resume inference actions.
 
-When `FLOP_AUTO_INFER_ENABLED=true`, FLOPPY can schedule 3–5 random paid Testnet prompts daily between 08:00 and 22:00 Africa/Lagos. This is off by default and is a separate opt-in from manual per-request spend confirmation. Scheduled sessions use the picker and signed-offer route, check wallet balance, apply a 17.5 FLOP daily escrow cap plus fees, and are not resubmitted after an unresolved result.
+When `FLOP_AUTO_INFER_ENABLED=true`, FLOPPY can schedule 3–5 random paid Testnet prompts daily between 08:00 and 22:00 Africa/Lagos. This is off by default and is a separate opt-in from manual per-request spend confirmation. Scheduled sessions use the picker and signed-offer route, check wallet balance against a live fee estimate plus a 25% safety margin, apply a 17.5 FLOP daily escrow cap plus fees, and are not resubmitted after an unresolved result.
 
 ## Safety and limits
 
 - Keep `.env`, `.data`, wallet keystores, broker keys, and wallet passwords private.
 - Prompts are sent to the selected Testnet service or miner. Do not send sensitive personal information.
 - Free broker trial calls are free and unscored; they do not spend from the local wallet.
-- Paid offer-based inference spends from the Testnet wallet. Signed-offer routing does not fall back to force-open, but a cooperative close can pay the full escrow; reserve additional funds for fees.
+- Paid offer-based inference spends from the Testnet wallet. Signed-offer routing does not fall back to force-open, but a cooperative close can pay the full escrow. Fees are quoted before confirmation, can be significant, and can change before inclusion; keep the required safety margin available.
 - An offer may be unavailable even when the picker returns a miner. Review the confirmation details and do not retry an unresolved channel until you inspect its state.
 - Testnet and Devnet can have different faucet rules, RPC availability, and wallet balances. The inference routes described here are Testnet-only.

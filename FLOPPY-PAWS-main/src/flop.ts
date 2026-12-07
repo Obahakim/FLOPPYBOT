@@ -106,46 +106,53 @@ async function getTestnetModelDetails(): Promise<TestnetModelDetails> {
   }
 }
 
+type TestnetOfferTerms = {
+  miner?: unknown;
+  modelHash?: unknown;
+  precision?: unknown;
+  enclaveKey?: unknown;
+  minEscrow?: unknown;
+  maxTurns?: unknown;
+  maxDuration?: unknown;
+  reattestEvery?: unknown;
+  capacityHint?: unknown;
+  expiry?: unknown;
+  nonce?: unknown;
+  feeProfile?: unknown;
+  forward?: unknown;
+};
+
 type TestnetOfferListing = {
   ok?: boolean;
   offers?: Array<{
-    offer?: {
-      miner?: unknown;
-      modelHash?: unknown;
-      precision?: unknown;
-      enclaveKey?: unknown;
-    };
+    offer?: TestnetOfferTerms;
+    minerSignature?: unknown;
   }>;
 };
+
+type EscrowSelectedTestnetMiner = PickedTestnetMiner & {
+  offerMinimumFlop: string;
+};
+
+export type FeeQuotedTestnetMiner = EscrowSelectedTestnetMiner & {
+  estimatedOpenFeeRaw: string;
+};
+
+type EscrowSelection = 'offer-minimum-plus-buffer' | 'configured-target';
+const directOfferEscrowBufferRaw = 50_000_000_000_000_000n;
 
 async function validateTestnetMiner(
   miner: PickedTestnetMiner,
   modelDetails: TestnetModelDetails,
-): Promise<PickedTestnetMiner> {
+  escrowSelection: EscrowSelection,
+): Promise<FeeQuotedTestnetMiner> {
   if (miner.model !== TESTNET_DIRECT_MODEL) throw new Error(`Unexpected model ${miner.model}.`);
   if (miner.modelHash && miner.modelHash.toLowerCase() !== modelDetails.hash.toLowerCase()) {
     throw new Error('The discovery feed model hash does not match the registered Testnet model.');
   }
 
-  const listing = await runJson<TestnetOfferListing>([
-    '--network', 'testnet',
-    '--output', 'agent',
-    'session', 'offers',
-    '--indexer', miner.indexerUrl,
-    '--miner', miner.miner,
-    '--model-hash', modelDetails.hash,
-    '--precision', '2',
-    '--max-flop', miner.maxFlop,
-  ], 120_000);
-  const offer = listing.offers?.find(({ offer: terms }) => (
-    terms?.miner === miner.miner
-    && typeof terms.modelHash === 'string'
-    && terms.modelHash.toLowerCase() === modelDetails.hash.toLowerCase()
-    && terms.precision === 2
-  ))?.offer;
-  if (!listing.ok || !offer) {
-    throw new Error(`No current signed offer from this miner fits the ${miner.maxFlop} FLOP escrow.`);
-  }
+  const signedOffer = await getCurrentSignedTestnetOffer(miner, modelDetails);
+  const offer = signedOffer.offer;
   if (typeof offer.enclaveKey !== 'string' || !/^0x[0-9a-f]{64}$/i.test(offer.enclaveKey)) {
     throw new Error('The verified offer did not include a valid miner session key.');
   }
@@ -157,10 +164,166 @@ async function validateTestnetMiner(
     enclaveKey: hexToBytes(offer.enclaveKey),
     modelIdentity: modelDetails.modelIdentity,
   }, fetch, AbortSignal.timeout(25_000), 2);
-  return miner;
+  const offerMinimumRaw = parseOfferBigInt(offer.minEscrow, 'minimum escrow');
+  const targetEscrowRaw = flopAmountToRaw(miner.maxFlop);
+  const escrowRaw = escrowSelection === 'offer-minimum-plus-buffer'
+    ? offerMinimumRaw + directOfferEscrowBufferRaw
+    : targetEscrowRaw;
+  if (offerMinimumRaw > targetEscrowRaw) {
+    throw new Error(`The signed offer minimum ${rawToFlopAmount(offerMinimumRaw)} FLOP exceeds the ${miner.maxFlop} FLOP escrow target.`);
+  }
+  if (escrowRaw > targetEscrowRaw) {
+    throw new Error(`The offer minimum plus the 0.05 FLOP buffer exceeds the ${miner.maxFlop} FLOP escrow target.`);
+  }
+  const selectedMiner: EscrowSelectedTestnetMiner = {
+    ...miner,
+    maxFlop: rawToFlopAmount(escrowRaw),
+    offerMinimumFlop: rawToFlopAmount(offerMinimumRaw),
+  };
+  const estimatedOpenFeeRaw = await estimateOfferOpenFee(selectedMiner, modelDetails, offer, signedOffer.minerSignature);
+  return { ...selectedMiner, estimatedOpenFeeRaw: estimatedOpenFeeRaw.toString() };
 }
 
-export async function selectTestnetMiner(targetFlop = '3.5'): Promise<PickedTestnetMiner> {
+async function getCurrentSignedTestnetOffer(
+  miner: PickedTestnetMiner,
+  modelDetails: TestnetModelDetails,
+): Promise<{ offer: TestnetOfferTerms; minerSignature: string }> {
+  const listing = await runJson<TestnetOfferListing>([
+    '--network', 'testnet',
+    '--output', 'agent',
+    'session', 'offers',
+    '--indexer', miner.indexerUrl,
+    '--miner', miner.miner,
+    '--model-hash', modelDetails.hash,
+    '--precision', '2',
+    '--max-flop', miner.maxFlop,
+  ], 120_000);
+  const signedOffer = listing.offers?.find(({ offer: terms }) => (
+    terms?.miner === miner.miner
+    && typeof terms.modelHash === 'string'
+    && terms.modelHash.toLowerCase() === modelDetails.hash.toLowerCase()
+    && terms.precision === 2
+  ));
+  if (!listing.ok || !signedOffer?.offer || typeof signedOffer.minerSignature !== 'string') {
+    throw new Error(`No current signed offer from this miner fits the ${miner.maxFlop} FLOP escrow.`);
+  }
+  return { offer: signedOffer.offer, minerSignature: signedOffer.minerSignature };
+}
+
+export async function quoteDirectMinerOpenFee(miner: FeeQuotedTestnetMiner): Promise<bigint> {
+  const modelDetails = await getTestnetModelDetails();
+  const signedOffer = await getCurrentSignedTestnetOffer(miner, modelDetails);
+  if (parseOfferBigInt(signedOffer.offer.minEscrow, 'minimum escrow') !== flopAmountToRaw(miner.offerMinimumFlop)) {
+    throw new Error('The signed offer minimum changed after confirmation. No transaction was submitted; send /infer again to review the current offer.');
+  }
+  return estimateOfferOpenFee(miner, modelDetails, signedOffer.offer, signedOffer.minerSignature);
+}
+
+async function estimateOfferOpenFee(
+  miner: EscrowSelectedTestnetMiner,
+  modelDetails: TestnetModelDetails,
+  offer: TestnetOfferTerms,
+  minerSignature: string,
+): Promise<bigint> {
+  if (typeof offer.miner !== 'string' || offer.miner !== miner.miner
+    || typeof offer.modelHash !== 'string' || offer.modelHash.toLowerCase() !== modelDetails.hash.toLowerCase()
+    || typeof offer.enclaveKey !== 'string'
+    || typeof offer.precision !== 'number' || offer.precision !== 2
+    || parseOfferBigInt(offer.minEscrow, 'minimum escrow') > flopAmountToRaw(miner.maxFlop)
+    || (offer.forward !== undefined && offer.forward !== null)) {
+    throw new Error('The signed offer cannot be safely quoted for a paid session.');
+  }
+  const feeProfile = offer.feeProfile === undefined || offer.feeProfile === null
+    ? undefined
+    : parseOfferNumber(offer.feeProfile, 'fee profile');
+  if (feeProfile !== undefined && feeProfile !== 1) {
+    throw new Error('The signed offer uses an unsupported inference fee profile.');
+  }
+  const sessionOffer = {
+    ...(feeProfile === undefined ? {} : { feeProfile: 1 as const }),
+    miner: offer.miner,
+    modelHash: hexToBytes(offer.modelHash),
+    precision: offer.precision,
+    enclaveKey: hexToBytes(offer.enclaveKey),
+    minEscrow: parseOfferBigInt(offer.minEscrow, 'minimum escrow'),
+    maxTurns: parseOfferNumber(offer.maxTurns, 'maximum turns'),
+    maxDuration: parseOfferBigInt(offer.maxDuration, 'maximum duration'),
+    reattestEvery: parseOfferNumber(offer.reattestEvery, 'reattest interval'),
+    capacityHint: parseOfferNumber(offer.capacityHint, 'capacity hint'),
+    expiry: parseOfferBigInt(offer.expiry, 'offer expiry'),
+    nonce: parseOfferBigInt(offer.nonce, 'offer nonce'),
+  };
+  const address = await walletAddress();
+  const [method, args] = computeChannel.offerOpenCall({
+    offer: sessionOffer,
+    minerSignature: parseHexBytes(minerSignature, 64, 'miner signature'),
+    measuredRoot: modelDetails.modelIdentity.measuredRoot,
+    decodePolicyHash: modelDetails.modelIdentity.decodePolicyHash,
+    agentKey: decodeAddress(address),
+    escrow: flopAmountToRaw(miner.maxFlop),
+    agentSignature: new Uint8Array(64),
+  });
+  const profile = getFlopNetworkProfile('testnet');
+  if (!profile.expectedGenesisHash) throw new Error('The Testnet profile has no pinned genesis hash.');
+  const api = await connectFlopApi(profile.rpc, undefined, { expectedGenesisHash: profile.expectedGenesisHash });
+  try {
+    if (method === 'forceOpen') throw new Error('A force-open fee quote is not valid for this paid route.');
+    const pallet = api.tx.computeChannel;
+    if (!pallet) throw new Error('Testnet compute-channel calls are unavailable for fee quoting.');
+    const openCall = method === 'openChannelWithOffer'
+      ? pallet.openChannelWithOffer
+      : pallet.openChannelWithProfiledOffer;
+    if (typeof openCall !== 'function') throw new Error('The Testnet signed-offer call is unavailable for fee quoting.');
+    const transaction = openCall(...args);
+    const quote = await transaction.paymentInfo(address);
+    const fee = BigInt(quote.partialFee.toString());
+    if (fee <= 0n) throw new Error('The Testnet returned an invalid paid-session fee estimate.');
+    return fee;
+  } finally {
+    await api.disconnect();
+  }
+}
+
+function parseOfferBigInt(value: unknown, label: string): bigint {
+  if ((typeof value !== 'string' && typeof value !== 'number') || !/^(?:0|[1-9]\d*)$/.test(String(value))) {
+    throw new Error(`The signed offer has an invalid ${label}.`);
+  }
+  return BigInt(String(value));
+}
+
+function parseOfferNumber(value: unknown, label: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`The signed offer has an invalid ${label}.`);
+  }
+  return value;
+}
+
+function parseHexBytes(value: string, length: number, label: string): Uint8Array {
+  if (!new RegExp(`^0x(?:[0-9a-f]{2}){${length}}$`, 'i').test(value)) {
+    throw new Error(`The signed offer has an invalid ${label}.`);
+  }
+  return Uint8Array.from(Buffer.from(value.slice(2), 'hex'));
+}
+
+function flopAmountToRaw(value: string): bigint {
+  const [whole, fraction = ''] = value.split('.');
+  if (fraction.length > 18 || !/^\d+$/.test(whole ?? '') || !/^\d*$/.test(fraction)) {
+    throw new Error('Configured direct escrow is not a valid FLOP amount.');
+  }
+  return BigInt(whole!) * 10n ** 18n + BigInt((fraction + '0'.repeat(18)).slice(0, 18) || '0');
+}
+
+function rawToFlopAmount(raw: bigint): string {
+  const scale = 10n ** 18n;
+  const whole = raw / scale;
+  const fraction = (raw % scale).toString().padStart(18, '0').replace(/0+$/, '');
+  return fraction ? `${whole}.${fraction}` : whole.toString();
+}
+
+export async function selectTestnetMiner(
+  targetFlop = '3.5',
+  escrowSelection: EscrowSelection = 'offer-minimum-plus-buffer',
+): Promise<FeeQuotedTestnetMiner> {
   const modelDetails = await getTestnetModelDetails();
   await computeChannel.ready();
   const failures: string[] = [];
@@ -168,7 +331,7 @@ export async function selectTestnetMiner(targetFlop = '3.5'): Promise<PickedTest
   try {
     const candidate = await pickTestnetMiner(targetFlop);
     try {
-      return await validateTestnetMiner(candidate, modelDetails);
+      return await validateTestnetMiner(candidate, modelDetails, escrowSelection);
     } catch (error) {
       failures.push(`${candidate.source} candidate ${candidate.miner}: ${errorMessage(error)}`);
     }
@@ -180,7 +343,7 @@ export async function selectTestnetMiner(targetFlop = '3.5'): Promise<PickedTest
     const candidates = await getFlopMeshTestnetMiners(targetFlop);
     for (const candidate of candidates) {
       try {
-        return await validateTestnetMiner(candidate, modelDetails);
+        return await validateTestnetMiner(candidate, modelDetails, escrowSelection);
       } catch (error) {
         failures.push(`${candidate.source} candidate ${candidate.miner}: ${errorMessage(error)}`);
       }
