@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 
 const activityPath = resolve('.data/activity.json');
-export type ActivityStatus = 'running' | 'settled' | 'pending' | 'failed' | 'nonqualifying';
+export type ActivityStatus = 'running' | 'settled' | 'pending' | 'failed' | 'nonqualifying' | 'free';
 export type Activity = {
   id: string;
   startedAt: string;
@@ -64,6 +64,7 @@ export async function inferenceStats(): Promise<{
   failed: number;
   pending: number;
   nonqualifying: number;
+  freeUnscored: number;
   lastStartedAt?: string;
 }> {
   const activities = await readActivities();
@@ -73,6 +74,7 @@ export async function inferenceStats(): Promise<{
     failed: activities.filter(({ status }) => status === 'failed').length,
     pending: activities.filter(({ status }) => status === 'pending' || status === 'running').length,
     nonqualifying: activities.filter(({ status }) => status === 'nonqualifying').length,
+    freeUnscored: activities.filter(({ route }) => route === 'testnet-broker-free').length,
     lastStartedAt: activities.at(-1)?.startedAt,
   };
 }

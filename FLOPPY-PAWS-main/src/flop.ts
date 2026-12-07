@@ -1,11 +1,11 @@
 import { execFile } from 'node:child_process';
-import { lstat, readFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
-import { homedir } from 'node:os';
+import { readFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { randomUUID } from 'node:crypto';
-import { FlopClient, FlopHTTPError, FlopTransportError } from '@flop-labs/client';
+import { computeChannel, connectFlopApi, getFlopNetworkProfile, OnChainModelRegistry, readMeasuredRoot } from '@flop-labs/sdk';
+import { decodeAddress } from '@polkadot/util-crypto';
 import { config } from './config.js';
+import { getFlopMeshTestnetMiners, pickTestnetMiner, TESTNET_DIRECT_MODEL, type PickedTestnetMiner } from './miner-picker.js';
 
 const execFileAsync = promisify(execFile);
 export type GatewayNetwork = 'testnet' | 'devnet';
@@ -21,7 +21,7 @@ async function execute(args: string[], timeout = 120_000): Promise<{ stdout: str
     maxBuffer: 1024 * 1024,
     env: {
       ...process.env,
-      FLOP_KEY_PASSWORD: config.FLOP_KEY_PASSWORD,
+      ...(config.FLOP_KEY_PASSWORD ? { FLOP_KEY_PASSWORD: config.FLOP_KEY_PASSWORD } : {}),
       FLOP_RPC_TIMEOUT_MS: String(config.FLOP_RPC_TIMEOUT_MS),
     },
   });
@@ -42,8 +42,172 @@ async function runJson<T>(args: string[], timeout = 30_000): Promise<T> {
   }
 }
 
+type TestnetModelIdentity = {
+  requestedSlug: string;
+  registryModel: string;
+  registryVersion: string;
+  modelHash: Uint8Array;
+  precision: number;
+  decodePolicyHash: Uint8Array;
+  measuredRoot: Uint8Array;
+  backendModelName: string;
+};
+
+type TestnetModelDetails = {
+  hash: string;
+  genesisHash: Uint8Array;
+  modelIdentity: TestnetModelIdentity;
+};
+
+async function getTestnetModelDetails(): Promise<TestnetModelDetails> {
+  const profile = getFlopNetworkProfile('testnet');
+  const expectedGenesisHash = profile.expectedGenesisHash;
+  if (!expectedGenesisHash) throw new Error('The Testnet profile has no pinned genesis hash.');
+  const api = await connectFlopApi(profile.rpc, undefined, { expectedGenesisHash });
+  try {
+    const model = await new OnChainModelRegistry(api).getModelByName('Qwen/Qwen3-8B');
+    if (!model) throw new Error(`The registered Testnet model ${TESTNET_DIRECT_MODEL} was not found.`);
+    const modelHash = hexToBytes(model.hash);
+    const modelRegistry = api.query.modelRegistry;
+    if (!modelRegistry?.models || !modelRegistry.allowedDecodePolicies) {
+      throw new Error('The Testnet model registry queries are unavailable.');
+    }
+    const modelRecord: unknown = (await modelRegistry.models(modelHash)).toJSON();
+    if (!isObjectRecord(modelRecord) || modelRecord.status !== 'Verified') {
+      throw new Error(`The registered Testnet model ${TESTNET_DIRECT_MODEL} is unavailable or not verified.`);
+    }
+    if (!Array.isArray(modelRecord.supportedPrecisions) || !modelRecord.supportedPrecisions.includes('BF16')) {
+      throw new Error(`The registered Testnet model ${TESTNET_DIRECT_MODEL} does not support BF16.`);
+    }
+
+    const policies: unknown = (await modelRegistry.allowedDecodePolicies(modelHash)).toJSON();
+    if (!Array.isArray(policies) || policies.length !== 1 || typeof policies[0] !== 'string') {
+      throw new Error(`The registered Testnet model ${TESTNET_DIRECT_MODEL} does not have one unambiguous decode policy.`);
+    }
+    const measuredRoot = await readMeasuredRoot(api, model.hash, 'BF16');
+    if (!measuredRoot) throw new Error(`The registered Testnet model ${TESTNET_DIRECT_MODEL} has no BF16 measured root.`);
+
+    return {
+      hash: model.hash,
+      genesisHash: hexToBytes(expectedGenesisHash),
+      modelIdentity: {
+        requestedSlug: TESTNET_DIRECT_MODEL,
+        registryModel: model.name,
+        registryVersion: model.version,
+        modelHash,
+        precision: 2,
+        decodePolicyHash: hexToBytes(policies[0]),
+        measuredRoot: hexToBytes(measuredRoot),
+        backendModelName: model.name,
+      },
+    };
+  } finally {
+    await api.disconnect();
+  }
+}
+
+type TestnetOfferListing = {
+  ok?: boolean;
+  offers?: Array<{
+    offer?: {
+      miner?: unknown;
+      modelHash?: unknown;
+      precision?: unknown;
+      enclaveKey?: unknown;
+    };
+  }>;
+};
+
+async function validateTestnetMiner(
+  miner: PickedTestnetMiner,
+  modelDetails: TestnetModelDetails,
+): Promise<PickedTestnetMiner> {
+  if (miner.model !== TESTNET_DIRECT_MODEL) throw new Error(`Unexpected model ${miner.model}.`);
+  if (miner.modelHash && miner.modelHash.toLowerCase() !== modelDetails.hash.toLowerCase()) {
+    throw new Error('The discovery feed model hash does not match the registered Testnet model.');
+  }
+
+  const listing = await runJson<TestnetOfferListing>([
+    '--network', 'testnet',
+    '--output', 'agent',
+    'session', 'offers',
+    '--indexer', miner.indexerUrl,
+    '--miner', miner.miner,
+    '--model-hash', modelDetails.hash,
+    '--precision', '2',
+    '--max-flop', miner.maxFlop,
+  ], 120_000);
+  const offer = listing.offers?.find(({ offer: terms }) => (
+    terms?.miner === miner.miner
+    && typeof terms.modelHash === 'string'
+    && terms.modelHash.toLowerCase() === modelDetails.hash.toLowerCase()
+    && terms.precision === 2
+  ))?.offer;
+  if (!listing.ok || !offer) {
+    throw new Error(`No current signed offer from this miner fits the ${miner.maxFlop} FLOP escrow.`);
+  }
+  if (typeof offer.enclaveKey !== 'string' || !/^0x[0-9a-f]{64}$/i.test(offer.enclaveKey)) {
+    throw new Error('The verified offer did not include a valid miner session key.');
+  }
+
+  await computeChannel.fetchProvenSessionInfo(miner.endpoint, {
+    genesisHash: modelDetails.genesisHash,
+    account: decodeAddress(miner.miner),
+    minerAddress: miner.miner,
+    enclaveKey: hexToBytes(offer.enclaveKey),
+    modelIdentity: modelDetails.modelIdentity,
+  }, fetch, AbortSignal.timeout(25_000), 2);
+  return miner;
+}
+
+export async function selectTestnetMiner(targetFlop = '3.5'): Promise<PickedTestnetMiner> {
+  const modelDetails = await getTestnetModelDetails();
+  await computeChannel.ready();
+  const failures: string[] = [];
+
+  try {
+    const candidate = await pickTestnetMiner(targetFlop);
+    try {
+      return await validateTestnetMiner(candidate, modelDetails);
+    } catch (error) {
+      failures.push(`${candidate.source} candidate ${candidate.miner}: ${errorMessage(error)}`);
+    }
+  } catch (error) {
+    failures.push(`${error instanceof Error && error.message.includes('HTTP') ? 'Testnet picker' : 'Testnet picker discovery'}: ${errorMessage(error)}`);
+  }
+
+  try {
+    const candidates = await getFlopMeshTestnetMiners(targetFlop);
+    for (const candidate of candidates) {
+      try {
+        return await validateTestnetMiner(candidate, modelDetails);
+      } catch (error) {
+        failures.push(`${candidate.source} candidate ${candidate.miner}: ${errorMessage(error)}`);
+      }
+    }
+  } catch (error) {
+    failures.push(`FLOPMesh discovery: ${errorMessage(error)}`);
+  }
+
+  throw new Error(`No paid Testnet miner passed signed-offer and live-readiness checks. ${failures.join(' | ')}`);
+}
+
+function hexToBytes(value: string): Uint8Array {
+  if (!/^0x[0-9a-f]{64}$/i.test(value)) throw new Error('Expected a 32-byte hexadecimal value.');
+  return Uint8Array.from(Buffer.from(value.slice(2), 'hex'));
+}
+
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 export async function walletAddress(): Promise<string> {
-  const result = await runJson<{ address?: string }>(['keys', 'inspect', config.FLOP_KEYSTORE_PATH]);
+  const keystorePath = requireWalletConfiguration();
+  const result = await runJson<{ address?: string }>(['keys', 'inspect', keystorePath]);
   if (!result.address) throw new Error('The configured keystore did not contain a public address.');
   return result.address;
 }
@@ -55,7 +219,8 @@ export async function requestFaucet(address: string, network: GatewayNetwork, no
   transfer?: string;
   nonce?: number;
 }> {
-  const keystore = config.FLOP_DID_KEYSTORE_PATH ?? config.FLOP_KEYSTORE_PATH;
+  const configuredKeystore = requireWalletConfiguration();
+  const keystore = config.FLOP_DID_KEYSTORE_PATH ?? configuredKeystore;
   return runJson([
     '--network', network,
     '--keystore', keystore,
@@ -81,77 +246,6 @@ export async function networkStatus(network: GatewayNetwork): Promise<string> {
   return run(['--network', network, 'network', 'status']);
 }
 
-type GatewayCredential = { gateway: string; key: string; model: string };
-
-async function gatewayCredential(network: GatewayNetwork): Promise<GatewayCredential> {
-  const gateway = network === 'testnet'
-    ? config.FLOP_GATEWAY_URL ?? 'https://gateway.testnet.flop.network'
-    : 'https://api.flop.network';
-  const gatewayUrl = new URL(gateway);
-  if (gatewayUrl.protocol !== 'https:' && !['localhost', '127.0.0.1', '::1'].includes(gatewayUrl.hostname)) {
-    throw new Error('Gateway credentials may only be sent to HTTPS endpoints (or a loopback development endpoint).');
-  }
-  const credentialPathValue = network === 'testnet'
-    ? config.FLOP_TESTNET_GATEWAY_CREDENTIAL_PATH
-      ?? config.FLOP_GATEWAY_CREDENTIAL_PATH
-      ?? join(homedir(), '.flop', 'testnet-wallet-agent-key.json')
-    : config.FLOP_DEVNET_GATEWAY_CREDENTIAL_PATH
-      ?? join(homedir(), '.flop', 'devnet-wallet-agent-key.json');
-  const credentialPath = resolve(credentialPathValue);
-  let stat;
-  try {
-    stat = await lstat(credentialPath);
-  } catch {
-    throw new Error(`No ${network} gateway credential is configured. Set ${network === 'testnet' ? 'FLOP_TESTNET_GATEWAY_CREDENTIAL_PATH' : 'FLOP_DEVNET_GATEWAY_CREDENTIAL_PATH'} to a valid local ${network} credential file.`);
-  }
-  if (!stat.isFile() || stat.isSymbolicLink()) {
-    throw new Error('Gateway credential path must point to a regular local file.');
-  }
-
-  let parsed: Partial<GatewayCredential>;
-  try {
-    parsed = JSON.parse(await readFile(credentialPath, 'utf8')) as Partial<GatewayCredential>;
-  } catch {
-    throw new Error('Gateway credential file is unreadable or invalid. Recheck the CLI credential path.');
-  }
-  if (parsed.gateway !== gateway || typeof parsed.key !== 'string' || !parsed.key.startsWith('flop_') || typeof parsed.model !== 'string' || !parsed.model) {
-    throw new Error(`Local credential does not match the FLOP ${network} gateway (${gateway}).`);
-  }
-  return parsed as GatewayCredential;
-}
-
-export async function runGatewayInference(prompt: string, network: GatewayNetwork): Promise<string> {
-  const credential = await gatewayCredential(network);
-  const client = new FlopClient({ baseURL: `${credential.gateway}/v1`, apiKey: credential.key });
-  const requestId = randomUUID();
-  try {
-    const result = await client.createChatCompletion({
-      model: credential.model,
-      messages: [{ role: 'user', content: prompt }],
-      max_tokens: 256,
-      max_cost_flop: config.FLOP_GATEWAY_MAX_COST,
-      max_wait_ms: 120_000,
-      stream: false,
-    }, {
-      idempotencyKey: requestId,
-      correlationId: requestId,
-      signal: AbortSignal.timeout(130_000),
-    });
-    const content = result.choices[0]?.message.content;
-    if (!content?.trim()) throw new Error('Gateway completed the request without text output.');
-    return content.trim();
-  } catch (error) {
-    if (error instanceof FlopHTTPError) {
-      const retry = error.retryAfter ? ` Retry-After: ${error.retryAfter}.` : '';
-      throw new Error(`FLOP gateway returned HTTP ${error.status}.${retry} Request ID: ${requestId}.`);
-    }
-    if (error instanceof FlopTransportError) {
-      throw new Error(`Gateway outcome is unknown; check request ${requestId} before retrying.`);
-    }
-    throw error;
-  }
-}
-
 export type DirectMinerResult = {
   reply?: string;
   miner?: string;
@@ -162,52 +256,40 @@ export type DirectMinerResult = {
   completion_tokens?: string;
 };
 
-export function directMinerConfiguration(): {
-  miner: string;
-  model: string;
-  endpoint: string;
-  maxFlop: string;
-  authTokenEnv?: string;
-} {
-  if (!config.FLOP_DIRECT_MINER_SS58 || !config.FLOP_DIRECT_MODEL || !config.FLOP_DIRECT_ENDPOINT) {
-    throw new Error('Direct Miner route is not configured. Set FLOP_DIRECT_MINER_SS58, FLOP_DIRECT_MODEL, and FLOP_DIRECT_ENDPOINT in .env.');
-  }
-  return {
-    miner: config.FLOP_DIRECT_MINER_SS58,
-    model: config.FLOP_DIRECT_MODEL,
-    endpoint: config.FLOP_DIRECT_ENDPOINT,
-    maxFlop: config.FLOP_DIRECT_MAX_FLOP,
-    authTokenEnv: config.FLOP_DIRECT_AUTH_TOKEN_ENV,
-  };
-}
-
-export async function runDirectMinerInference(prompt: string, network: GatewayNetwork): Promise<DirectMinerResult> {
-  const direct = directMinerConfiguration();
-  const keystore = config.FLOP_DID_KEYSTORE_PATH ?? config.FLOP_KEYSTORE_PATH;
+export async function runDirectMinerInference(prompt: string, miner: PickedTestnetMiner): Promise<DirectMinerResult> {
+  const configuredKeystore = requireWalletConfiguration();
+  const keystore = config.FLOP_DID_KEYSTORE_PATH ?? configuredKeystore;
   const args = [
-    '--network', network,
+    '--network', 'testnet',
     '--keystore', keystore,
     '--password-env', 'FLOP_KEY_PASSWORD',
     'session', 'run',
-    '--miner', direct.miner,
-    '--model', direct.model,
+    '--miner', miner.miner,
+    '--model', miner.model,
     '--prompt', prompt,
-    '--max-flop', direct.maxFlop,
-    '--max-duration', '1200',
+    '--max-flop', miner.maxFlop,
     '--max-tokens', '256',
-    '--via', 'force',
-    '--endpoint', direct.endpoint,
+    '--via', 'offer',
+    '--indexer', miner.indexerUrl,
+    '--endpoint', miner.endpoint,
     '--json',
   ];
-  if (direct.authTokenEnv) args.splice(args.length - 1, 0, '--auth-token-env', direct.authTokenEnv);
   return runJson<DirectMinerResult>(args, 1_300_000);
 }
 
 export async function hasKeystore(): Promise<boolean> {
+  if (!config.FLOP_KEYSTORE_PATH || !config.FLOP_KEY_PASSWORD) return false;
   try {
     await readFile(resolve(config.FLOP_KEYSTORE_PATH));
     return true;
   } catch {
     return false;
   }
+}
+
+function requireWalletConfiguration(): string {
+  if (!config.FLOP_KEYSTORE_PATH || !config.FLOP_KEY_PASSWORD) {
+    throw new Error('Wallet is not configured. Run `npm run setup` and select the paid Testnet route to configure one.');
+  }
+  return config.FLOP_KEYSTORE_PATH;
 }

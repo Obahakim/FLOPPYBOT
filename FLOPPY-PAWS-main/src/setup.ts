@@ -5,8 +5,8 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { parse } from 'dotenv';
+import { discoverTestnetBrokerModels } from './broker.js';
 import { inspectAgentIdentity } from './did.js';
-import { pickTestnetMiner } from './miner-picker.js';
 
 const execFileAsync = promisify(execFile);
 let terminal: ReadlineInterface | undefined;
@@ -16,12 +16,9 @@ let baseConfigurationSaved = false;
 const intentionallyClosedTerminals = new WeakSet<ReadlineInterface>();
 const queuedAnswers: string[] = [];
 const waitingAnswers: Array<{ resolve: (answer: string) => void; reject: (error: Error) => void }> = [];
-const testnetGateway = 'https://gateway.testnet.flop.network';
-type Credential = { gateway: string; key: string; model: string };
-
 async function main(): Promise<void> {
   console.log('FLOPPY terminal setup');
-  console.log('Choose an inference route. Gateway uses a gateway credential; Direct Miner uses a configured miner and wallet.');
+  console.log('Choose between the free, unscored Testnet broker route and paid, signed-offer Testnet inference.');
 
   const envText = await readFile('.env', 'utf8').catch((error: NodeJS.ErrnoException) => {
     if (error.code === 'ENOENT') return '';
@@ -36,21 +33,13 @@ async function main(): Promise<void> {
 
   const inferenceRoute = await askChoice(
     'Inference route',
-    ['gateway', 'miner'] as const,
-    current('FLOP_INFERENCE_ROUTE') === 'miner' ? 'miner' : 'gateway',
+    ['free', 'paid'] as const,
+    current('FLOP_INFERENCE_ROUTE') === 'paid' || current('FLOP_INFERENCE_ROUTE') === 'miner' ? 'paid' : 'free',
     {
-      gateway: 'requires an already-issued gateway credential; this setup validates Testnet credentials',
-      miner: 'direct session to a reachable miner; no gateway credential enrollment',
+      free: 'uses a broker key; no wallet is needed; calls are unscored',
+      paid: 'uses a wallet and confirms each spend before signed-offer inference',
     },
   );
-
-  const gateway = normalizeGateway(current('FLOP_GATEWAY_URL') ?? testnetGateway);
-  const gatewayIssue = validateGatewayInput(gateway);
-  if (gatewayIssue) throw new Error(gatewayIssue);
-
-  let credentialPath = current('FLOP_TESTNET_GATEWAY_CREDENTIAL_PATH')
-    ?? current('FLOP_GATEWAY_CREDENTIAL_PATH')
-    ?? join(homedir(), '.flop', 'testnet-wallet-agent-key.json');
 
   const botToken = await getBotToken(current('TELEGRAM_BOT_TOKEN'));
   const ownerIdCandidate = current('TELEGRAM_OWNER_ID');
@@ -60,25 +49,59 @@ async function main(): Promise<void> {
       ? undefined
       : 'Enter a positive numeric Telegram user ID.');
 
-  const defaultKeystorePath = current('FLOP_DID_KEYSTORE_PATH') ?? join('.data', 'agent-did.json');
-  let keystorePath = resolve(expandPath(defaultKeystorePath));
-  const accountAction = await isRegularFile(keystorePath) ? 'existing' : 'new';
-  if (accountAction === 'new' && !(await pathDoesNotExist(keystorePath))) {
-    keystorePath = await askValue(
-      'New identity keystore path (the default path already exists)',
-      join('.data', 'agent-did-2.json'),
-      async (value) => await pathDoesNotExist(value)
-        ? undefined
-        : 'That path already exists; choose another path to avoid overwriting an account.',
-    );
-  }
-  keystorePath = resolve(expandPath(keystorePath));
-
-  const keyPassword = await getKeyPassword(current('FLOP_KEY_PASSWORD'));
+  const brokerKey = inferenceRoute === 'free'
+    ? await getBrokerKey(current('FLOP_TESTNET_BROKER_KEY'))
+    : undefined;
+  const brokerModels = brokerKey ? await discoverTestnetBrokerModels(brokerKey) : undefined;
+  const selectedModel = brokerModels
+    ? await askValue(
+      'Testnet broker model',
+      brokerModels.includes(current('FLOP_TESTNET_MODEL') ?? '') ? current('FLOP_TESTNET_MODEL') : brokerModels[0],
+      (value) => brokerModels.includes(value) ? undefined : `Choose one of the catalog models: ${brokerModels.join(', ')}`,
+    )
+    : undefined;
   const cliEntry = current('FLOP_CLI_ENTRY') ?? join('node_modules', '@flop-labs', 'cli', 'dist', 'cli.js');
-  const gatewayMaxCost = current('FLOP_GATEWAY_MAX_COST') ?? '0.25';
-  const directConfig = inferenceRoute === 'miner' ? await askDirectMinerSettings(current) : undefined;
-  const autoInferEnabled = inferenceRoute === 'miner'
+
+  let keystorePath: string | undefined;
+  let keyPassword: string | undefined;
+  let identity: Awaited<ReturnType<typeof inspectAgentIdentity>> | undefined;
+  if (inferenceRoute === 'paid') {
+    const defaultKeystorePath = current('FLOP_DID_KEYSTORE_PATH') ?? join('.data', 'agent-did.json');
+    let walletPath = resolve(expandPath(defaultKeystorePath));
+    const accountAction = await isRegularFile(walletPath) ? 'existing' : 'new';
+    if (accountAction === 'new' && !(await pathDoesNotExist(walletPath))) {
+      walletPath = await askValue(
+        'New identity keystore path (the default path already exists)',
+        join('.data', 'agent-did-2.json'),
+        async (value) => await pathDoesNotExist(value)
+          ? undefined
+          : 'That path already exists; choose another path to avoid overwriting an account.',
+      );
+    }
+    walletPath = resolve(expandPath(walletPath));
+    const password = await getKeyPassword(current('FLOP_KEY_PASSWORD'));
+    if (accountAction === 'new') {
+      await generateKeystore(cliEntry, walletPath, password, 'ed25519');
+      identityPathReady = walletPath;
+      console.log(`Created encrypted Ed25519 agent identity: ${walletPath}`);
+    } else {
+      await inspectAgentIdentity(walletPath, password);
+      await inspectKeystore(cliEntry, walletPath, password);
+      identityPathReady = walletPath;
+      console.log(`Using existing encrypted Ed25519 agent identity: ${walletPath}`);
+    }
+    identity = await inspectAgentIdentity(walletPath, password);
+    keystorePath = walletPath;
+    keyPassword = password;
+    console.log(`Local agent DID ready: ${identity.did}`);
+    console.log('The DID was derived from the local key; setup did not submit an on-chain registration transaction.');
+    console.log(`Agent address: ${identity.address}`);
+  }
+
+  const paidMaxFlop = inferenceRoute === 'paid'
+    ? await askValue('Per-request paid Testnet escrow target in FLOP', current('FLOP_DIRECT_MAX_FLOP') ?? '3.5', validateDirectEscrow)
+    : undefined;
+  const autoInferEnabled = inferenceRoute === 'paid'
     ? await askChoice(
       'Automatic wallet-paid inference',
       ['yes', 'no'] as const,
@@ -90,92 +113,32 @@ async function main(): Promise<void> {
     ) === 'yes'
     : false;
 
-  if (accountAction === 'new') {
-    await generateKeystore(cliEntry, keystorePath, keyPassword, 'ed25519');
-    identityPathReady = keystorePath;
-    console.log(`Created encrypted Ed25519 agent identity: ${keystorePath}`);
-  } else {
-    await inspectAgentIdentity(keystorePath, keyPassword);
-    await inspectKeystore(cliEntry, keystorePath, keyPassword);
-    identityPathReady = keystorePath;
-    console.log(`Using existing encrypted Ed25519 agent identity: ${keystorePath}`);
-  }
-  const identity = await inspectAgentIdentity(keystorePath, keyPassword);
-  console.log(`Local agent DID ready: ${identity.did}`);
-  console.log('The DID was derived from the local key; setup did not submit an on-chain registration transaction.');
-  console.log(`Agent address: ${identity.address}`);
-
   const envValues: Record<string, string> = {
     TELEGRAM_BOT_TOKEN: botToken,
     TELEGRAM_OWNER_ID: ownerId,
     FLOP_CLI_ENTRY: cliEntry,
-    FLOP_KEYSTORE_PATH: keystorePath,
-    FLOP_DID_KEYSTORE_PATH: keystorePath,
-    FLOP_DID: identity.did,
-    FLOP_KEY_PASSWORD: keyPassword,
-    FLOP_GATEWAY_MAX_COST: gatewayMaxCost,
-    FLOP_GATEWAY_URL: gateway,
     FLOP_INFERENCE_ROUTE: inferenceRoute,
-    ...(inferenceRoute === 'miner' ? { FLOP_AUTO_INFER_ENABLED: String(autoInferEnabled) } : {}),
+    FLOP_AUTO_INFER_ENABLED: String(autoInferEnabled),
+    ...(brokerKey ? { FLOP_TESTNET_BROKER_KEY: brokerKey, FLOP_TESTNET_MODEL: selectedModel! } : {}),
+    ...(keystorePath && keyPassword && identity ? {
+      FLOP_KEYSTORE_PATH: keystorePath,
+      FLOP_DID_KEYSTORE_PATH: keystorePath,
+      FLOP_DID: identity.did,
+      FLOP_KEY_PASSWORD: keyPassword,
+      FLOP_DIRECT_MAX_FLOP: paidMaxFlop!,
+    } : {}),
   };
-  if (directConfig) Object.assign(envValues, directConfig);
 
-  await writeEnv(envText, envValues);
+  await writeEnv(envText, envValues, [
+    'FLOP_DIRECT_MINER_SS58',
+    'FLOP_DIRECT_MODEL',
+    'FLOP_DIRECT_ENDPOINT',
+    'FLOP_DIRECT_AUTH_TOKEN_ENV',
+  ]);
   baseConfigurationSaved = true;
-  console.log('Local identity and route settings saved to .env before checking remote services.');
-
-  if (inferenceRoute === 'gateway') {
-    const credentialExists = await isRegularFile(credentialPath);
-    let credentialSource: 'enroll' | 'file' | 'skip' = credentialExists ? 'file' : 'skip';
-    if (!credentialExists) {
-      credentialSource = await askChoice(
-        'Gateway credential is missing',
-        ['enroll', 'file', 'skip'] as const,
-        'skip',
-        {
-          enroll: 'request or reuse a credential through the FLOP CLI',
-          file: 'use a credential file you already have',
-          skip: 'finish local setup and configure gateway access later',
-        },
-      );
-    }
-
-    if (credentialSource === 'enroll') {
-      try {
-        credentialPath = await enrollGatewayCredential(cliEntry);
-      } catch (error) {
-        credentialSource = 'skip';
-        console.error(`Gateway enrollment failed: ${error instanceof Error ? error.message : 'Unknown enrollment error.'}`);
-        console.log('Continuing with local setup. Gateway inference remains unavailable until a valid credential is configured.');
-      }
-    } else if (credentialSource === 'file' && !credentialExists) {
-      credentialPath = await askValue(
-        'Path to your local Testnet gateway credential file',
-        undefined,
-        async (value) => await isRegularFile(value) ? undefined : 'No regular credential file exists at that path.',
-      );
-      credentialPath = resolve(expandPath(credentialPath));
-    }
-
-    if (credentialSource !== 'skip') {
-      const credential = await readCredential(credentialPath, gateway);
-      await verifyGateway(gateway, credential);
-      envValues.FLOP_TESTNET_GATEWAY_CREDENTIAL_PATH = credentialPath;
-      console.log(`Gateway verified: ${gateway} (${credential.model})`);
-    } else {
-      delete envValues.FLOP_TESTNET_GATEWAY_CREDENTIAL_PATH;
-      console.log('Gateway credential setup skipped. The bot and local DID are configured; Gateway inference needs a valid credential.');
-    }
-  } else {
-    console.log('Direct Miner route selected. Gateway credential setup was skipped.');
-  }
-
-  await writeEnv(envText, envValues, inferenceRoute === 'gateway' && !envValues.FLOP_TESTNET_GATEWAY_CREDENTIAL_PATH
-    ? ['FLOP_TESTNET_GATEWAY_CREDENTIAL_PATH', 'FLOP_GATEWAY_CREDENTIAL_PATH']
-    : []);
-  console.log(`Configured agent identity: ${identity.did}`);
-  console.log('Telegram faucet confirmation signs locally with the encrypted identity keystore.');
-  console.log('.env saved. Keep it and the .data directory private; the account secret is encrypted in the keystore.');
+  console.log(inferenceRoute === 'paid'
+    ? 'Paid route settings and local identity saved. Keep the .env and .data directory private; the account secret is encrypted in the keystore.'
+    : 'Free Testnet trial settings saved. No wallet or keystore was needed.');
   console.log('Setup complete. Start the bot with: npm run dev');
 }
 
@@ -194,88 +157,19 @@ async function askValue(
   }
 }
 
-async function askDirectMinerSettings(current: (name: string) => string | undefined): Promise<Record<string, string>> {
-  const savedMiner = current('FLOP_DIRECT_MINER_SS58');
-  const savedModel = current('FLOP_DIRECT_MODEL');
-  const savedEndpoint = current('FLOP_DIRECT_ENDPOINT');
-  const hasConfiguredMiner = Boolean(savedMiner && savedModel && savedEndpoint);
-  const choice = await askChoice(
-    'Direct Miner selection',
-    ['configured', 'new'] as const,
-    hasConfiguredMiner ? 'configured' : 'new',
-    {
-      configured: hasConfiguredMiner ? 'reuse the miner saved in .env' : 'no complete miner is saved in .env',
-      new: 'pick an available Testnet miner for qwen/qwen3-8b',
-    },
-  );
-
-  let miner: string;
-  let model: string;
-  let endpoint: string;
-  let maxFlop: string;
-  let authTokenEnv = current('FLOP_DIRECT_AUTH_TOKEN_ENV');
-  if (choice === 'new') {
-    const picked = await pickTestnetMiner();
-    miner = picked.miner;
-    model = picked.model;
-    endpoint = picked.endpoint;
-    maxFlop = picked.maxFlop;
-    // Do not carry a bearer-token environment variable from a different miner.
-    authTokenEnv = undefined;
-    console.log(`Selected Testnet miner ${miner} (${model}) at ${endpoint}; escrow ${maxFlop} FLOP.`);
-  } else {
-    miner = await askValue(
-      'Direct Miner SS58 account',
-      savedMiner,
-      (value) => /^[1-9A-HJ-NP-Za-km-z]{32,50}$/.test(value)
-        ? undefined
-        : 'Enter the miner public SS58 account supplied by the miner operator.',
-    );
-    model = await askValue(
-      'Exact registered model slug',
-      savedModel,
-      (value) => value.length >= 3 && value.length <= 200
-        ? undefined
-        : 'Enter the exact model slug supplied by the miner operator.',
-    );
-    endpoint = await askValue(
-      'Miner session endpoint',
-      savedEndpoint,
-      validateDirectEndpoint,
-    );
-    maxFlop = await askValue(
-      'Maximum direct session escrow in FLOP',
-      current('FLOP_DIRECT_MAX_FLOP') ?? '3.5',
-      validateDirectEscrow,
-    );
+async function getBrokerKey(existing: string | undefined): Promise<string> {
+  if (existing) return existing;
+  while (true) {
+    const key = (await askSecret('Testnet broker key (input hidden): ')).trim();
+    if (key) return key;
+    console.error('A Testnet broker key is required for the free trial route.');
   }
-  return {
-    FLOP_DIRECT_MINER_SS58: miner,
-    FLOP_DIRECT_MODEL: model,
-    FLOP_DIRECT_ENDPOINT: endpoint,
-    FLOP_DIRECT_MAX_FLOP: maxFlop,
-    ...(choice === 'new' ? { FLOP_DIRECT_AUTH_TOKEN_ENV: '' } : {}),
-    ...(authTokenEnv ? { FLOP_DIRECT_AUTH_TOKEN_ENV: authTokenEnv } : {}),
-  };
 }
 
 function validateDirectEscrow(value: string): string | undefined {
   return /^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value) && Number(value) > 0 && Number(value) <= 100
     ? undefined
     : 'Enter a decimal amount greater than 0 and no more than 100 FLOP.';
-}
-
-function validateDirectEndpoint(value: string): string | undefined {
-  try {
-    const url = new URL(value);
-    if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '::1'].includes(url.hostname))) {
-      return 'Miner endpoints must use HTTPS (HTTP is allowed only for a loopback endpoint).';
-    }
-    if (url.username || url.password || url.search || url.hash) return 'Miner endpoint must not contain credentials, a query, or a fragment.';
-    return undefined;
-  } catch {
-    return 'Enter a valid miner session endpoint URL.';
-  }
 }
 
 async function askChoice<T extends string>(
@@ -347,20 +241,6 @@ async function getKeyPassword(existing: string | undefined): Promise<string> {
   }
 }
 
-async function enrollGatewayCredential(cliEntry: string): Promise<string> {
-  const result = await runCli(cliEntry, ['--network', 'testnet', 'agent', 'credential', '--json'], undefined, 240_000);
-  let metadata: { credential_path?: unknown };
-  try {
-    metadata = JSON.parse(result.stdout) as { credential_path?: unknown };
-  } catch {
-    throw new Error('FLOP CLI returned an unexpected credential-enrollment response.');
-  }
-  if (typeof metadata.credential_path !== 'string' || !metadata.credential_path) {
-    throw new Error('FLOP CLI did not report the local credential file path.');
-  }
-  return resolve(expandPath(metadata.credential_path));
-}
-
 function askSecret(prompt: string, visible = false): Promise<string> {
   const input = process.stdin;
   if (!input.isTTY) return Promise.reject(new Error('A real terminal is required to enter secret values.'));
@@ -411,87 +291,8 @@ function askSecret(prompt: string, visible = false): Promise<string> {
   });
 }
 
-function validateGatewayInput(value: string): string | undefined {
-  try {
-    const url = new URL(value);
-    if (url.protocol !== 'https:' && !['localhost', '127.0.0.1', '::1'].includes(url.hostname)) {
-      return 'Gateway credentials are only sent over HTTPS (or to a loopback development server).';
-    }
-    if (url.username || url.password || url.search || url.hash) return 'Gateway URL must not contain credentials, a query, or a fragment.';
-    return undefined;
-  } catch {
-    return 'Enter a valid gateway URL.';
-  }
-}
-
 function validTelegramOwnerId(value: string): boolean {
   return /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) > 0;
-}
-
-function normalizeGateway(value: string): string {
-  const url = new URL(value);
-  url.pathname = url.pathname.replace(/\/v1\/?$/, '').replace(/\/+$/, '');
-  return url.toString().replace(/\/$/, '');
-}
-
-async function readCredential(path: string, gateway: string): Promise<Credential> {
-  const credentialPath = expandPath(path);
-  let fileInfo;
-  try {
-    fileInfo = await lstat(credentialPath);
-  } catch {
-    throw new Error(`Gateway credential file not found: ${credentialPath}. Obtain a credential for ${gateway} through FLOP enrollment and retry setup.`);
-  }
-  if (!fileInfo.isFile() || fileInfo.isSymbolicLink()) throw new Error('Gateway credential path must be a regular local file, not a symlink.');
-
-  let value: Partial<Credential>;
-  try {
-    value = JSON.parse(await readFile(credentialPath, 'utf8')) as Partial<Credential>;
-  } catch {
-    throw new Error('Gateway credential file is unreadable or invalid JSON.');
-  }
-  if (value.gateway !== gateway || typeof value.key !== 'string' || !value.key.startsWith('flop_') || typeof value.model !== 'string' || !value.model) {
-    throw new Error('Credential does not match the selected FLOP Testnet gateway.');
-  }
-  return value as Credential;
-}
-
-async function verifyGateway(gateway: string, credential: Credential): Promise<void> {
-  const catalogResponse = await fetch(`${gateway}/v1/models`, {
-    redirect: 'error',
-    signal: AbortSignal.timeout(10_000),
-  }).catch(() => {
-    throw new Error(`Could not reach gateway model catalog at ${gateway}. Check the URL and network connection.`);
-  });
-  if (!catalogResponse.ok) throw new Error(`Gateway model catalog returned HTTP ${catalogResponse.status}.`);
-  const catalog = await catalogResponse.json() as { data?: unknown };
-  if (!catalog || !Array.isArray(catalog.data) || catalog.data.length === 0) throw new Error('Gateway returned no available models.');
-
-  const keyResponse = await fetch(`${gateway}/v1/keys/me`, {
-    headers: { Authorization: `Bearer ${credential.key}` },
-    redirect: 'error',
-    signal: AbortSignal.timeout(15_000),
-  }).catch(() => {
-    throw new Error('Could not validate the gateway credential. Check the credential file and network connection.');
-  });
-  if (!keyResponse.ok) throw new Error(`Gateway rejected the credential (HTTP ${keyResponse.status}). Use a valid credential already issued for this network.`);
-  const status = await keyResponse.json() as {
-    model_allowlist?: unknown;
-    scope?: { model_allowlist?: unknown };
-    remaining_quota?: unknown;
-    expires_at?: unknown;
-  };
-  const allowlist = status.model_allowlist ?? status.scope?.model_allowlist;
-  if (!Array.isArray(allowlist) || !allowlist.includes(credential.model)) {
-    throw new Error(`Credential is not authorized for its configured model (${credential.model}).`);
-  }
-  if (typeof status.remaining_quota !== 'number' || !Number.isFinite(status.remaining_quota) || status.remaining_quota <= 0) {
-    throw new Error('Gateway credential has no remaining quota.');
-  }
-  if (status.expires_at !== undefined && status.expires_at !== null
-      && (typeof status.expires_at !== 'number' || !Number.isFinite(status.expires_at) || status.expires_at <= Date.now())) {
-    throw new Error('Gateway credential has expired.');
-  }
 }
 
 async function generateKeystore(cliEntry: string, outputPath: string, password: string, type: 'sr25519' | 'ed25519'): Promise<void> {
@@ -597,7 +398,7 @@ function expandPath(path: string): string {
 main().catch((error: unknown) => {
   console.error(`Setup could not finish: ${error instanceof Error ? error.message : 'Unknown error.'}`);
   if (baseConfigurationSaved) {
-    console.error('Your DID and base settings were saved. Rerun setup to finish gateway credential validation.');
+    console.error('Base settings were saved. Rerun setup to change or complete route configuration.');
   } else if (identityPathReady) {
     console.error(`The identity keystore exists at ${identityPathReady}, but .env was not saved. Rerun setup to complete configuration.`);
   }

@@ -3,11 +3,12 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { config } from './config.js';
+import { discoverTestnetBrokerModels, runTestnetBrokerInference } from './broker.js';
 import { inspectAgentIdentity } from './did.js';
-import { accountBalance, directMinerConfiguration, hasKeystore, networkStatus, requestFaucet, runDirectMinerInference, runGatewayInference, walletAddress, type GatewayNetwork } from './flop.js';
+import { accountBalance, hasKeystore, networkStatus, requestFaucet, runDirectMinerInference, selectTestnetMiner, walletAddress, type GatewayNetwork } from './flop.js';
 import { inferenceStats, recordInferenceFinished, recordInferenceStarted } from './usage.js';
 import { getTodaySchedule, lagosDateKey, nextLagosMorning, randomPrompt, saveTodaySchedule, type AutoInferenceDay } from './auto-infer-scheduler.js';
-import { pickTestnetMiner, savePickedTestnetMiner } from './miner-picker.js';
+import type { PickedTestnetMiner } from './miner-picker.js';
 
 const bot = new Bot(config.TELEGRAM_BOT_TOKEN);
 let paused = false;
@@ -17,12 +18,11 @@ let pendingFaucetId: string | undefined;
 let pendingFaucetNetwork: GatewayNetwork | undefined;
 let pendingFaucetRetry: { id: string; address: string; nonce: string; chatId: number; network: GatewayNetwork; attempts: number; mode: 'unknown' | 'refused'; delaySeconds: number; timer: NodeJS.Timeout } | undefined;
 let inferenceNetwork: GatewayNetwork = 'testnet';
-let inferenceRoute: 'gateway' | 'miner' = config.FLOP_INFERENCE_ROUTE;
-let pendingDirectRequest: { id: string; prompt: string; network: GatewayNetwork } | undefined;
+let inferenceRoute: 'free' | 'paid' = config.FLOP_INFERENCE_ROUTE;
+let pendingDirectRequest: { id: string; prompt: string; miner: PickedTestnetMiner } | undefined;
 let setupComplete = false;
 let autoInferenceTimer: NodeJS.Timeout | undefined;
 let autoInferenceRunning = false;
-let minerPickerBusy = false;
 const dailyAutoEscrowCap = 17_500_000_000_000_000_000n;
 const autoSessionFeeReserve = 20_000_000_000_000_000n;
 
@@ -30,7 +30,7 @@ bot.use(async (ctx, next) => {
   if (ctx.from?.id !== config.TELEGRAM_OWNER_ID || ctx.chat?.type !== 'private') return;
   if (!setupComplete) {
     const isStart = ctx.message?.text?.split(/\s+/, 1)[0]?.replace(/@\w+$/, '') === '/start';
-    const selectionCallback = ctx.callbackQuery?.data && /^(network:set:(testnet|devnet)|route:set:(gateway|miner))$/.test(ctx.callbackQuery.data);
+    const selectionCallback = ctx.callbackQuery?.data && /^(network:set:(testnet|devnet)|route:set:(free|paid))$/.test(ctx.callbackQuery.data);
     if (!isStart && !selectionCallback) {
       if (ctx.callbackQuery) await ctx.answerCallbackQuery({ text: 'Please start the bot first: send /start and choose a network and route.' });
       else await ctx.reply('Please start the bot first by sending /start, then choose a network and inference route.');
@@ -43,7 +43,7 @@ bot.use(async (ctx, next) => {
 bot.command('start', async (ctx) => {
   clearAutoInferenceTimer();
   setupComplete = false;
-  await ctx.reply(`Choose FLOPPY's active network. Current selection: ${inferenceNetwork}. This controls inference, faucet, balance, and status.`, {
+  await ctx.reply(`Choose the network for wallet, faucet, balance, and status commands. Inference is available on Testnet.`, {
     reply_markup: new InlineKeyboard()
       .text('Use Testnet', 'network:set:testnet')
       .text('Use Devnet', 'network:set:devnet'),
@@ -61,11 +61,10 @@ bot.command('help', async (ctx) => {
     '/pause — disable inference actions',
     '/resume — enable inference actions',
     '/infer <prompt> — request inference through the selected route',
-    `Daily automatic Testnet inference: ${config.FLOP_AUTO_INFER_ENABLED ? 'enabled when Direct Miner is selected' : 'disabled'}.`,
-    '/network [testnet|devnet] — select the active network',
-    '/route [gateway|miner] — select gateway or direct miner inference',
-    '/miner [new] — keep the saved miner or pick a new Testnet miner',
-    `Per-request gateway cost ceiling: ${config.FLOP_GATEWAY_MAX_COST} FLOP.`,
+    '/models — discover models from the Testnet broker catalog',
+    `Daily automatic paid Testnet inference: ${config.FLOP_AUTO_INFER_ENABLED ? 'enabled when the paid route is selected' : 'disabled'}.`,
+    '/network [testnet|devnet] — select the network for wallet and status commands',
+    '/route [free|paid] — select free broker trial or paid offer-based inference',
     'Only the configured Telegram owner can use this bot.',
   ].join('\n'));
 });
@@ -83,7 +82,7 @@ bot.command('network', async (ctx) => {
     return ctx.reply('Usage: /network testnet or /network devnet');
   }
   inferenceNetwork = requested;
-  await ctx.reply(`FLOPPY switched to ${inferenceNetwork}; inference route remains ${inferenceRoute}.`);
+  await ctx.reply(`Wallet and status network set to ${inferenceNetwork}; inference route remains ${inferenceRoute} on Testnet.`);
   void armAutoInference();
 });
 
@@ -91,7 +90,7 @@ bot.callbackQuery(/^network:set:(testnet|devnet)$/, async (ctx) => {
   const wasConfigured = setupComplete;
   inferenceNetwork = ctx.match[1] as GatewayNetwork;
   await ctx.answerCallbackQuery({ text: `Network set to ${inferenceNetwork}.` });
-  await ctx.editMessageText(`FLOPPY network set to ${inferenceNetwork}.${wasConfigured ? ` Inference route remains ${inferenceRoute}.` : ''}`);
+  await ctx.editMessageText(`Wallet and status network set to ${inferenceNetwork}.${wasConfigured ? ` Inference route remains ${inferenceRoute} on Testnet.` : ''}`);
   if (!wasConfigured) {
     const chatId = ctx.chat?.id ?? ctx.from?.id;
     if (chatId) await askInferenceRoute(chatId);
@@ -101,15 +100,11 @@ bot.callbackQuery(/^network:set:(testnet|devnet)$/, async (ctx) => {
 });
 
 function askInferenceRoute(chatId: number): Promise<unknown> {
-  return bot.api.sendMessage(chatId, `Choose the ${networkLabel()} inference route:`, {
+  return bot.api.sendMessage(chatId, 'Choose a Testnet inference route:', {
     reply_markup: new InlineKeyboard()
-      .text('Direct Miner', 'route:set:miner')
-      .text(`${networkLabel()} Gateway`, 'route:set:gateway'),
+      .text('Free trial (unscored)', 'route:set:free')
+      .text('Paid (signed offer)', 'route:set:paid'),
   });
-}
-
-function networkLabel(): string {
-  return inferenceNetwork === 'devnet' ? 'Devnet' : 'Testnet';
 }
 
 function clearAutoInferenceTimer(): void {
@@ -119,7 +114,7 @@ function clearAutoInferenceTimer(): void {
 
 function autoInferenceEligible(): boolean {
   return config.FLOP_AUTO_INFER_ENABLED && setupComplete && !paused
-    && inferenceNetwork === 'testnet' && inferenceRoute === 'miner';
+    && inferenceRoute === 'paid';
 }
 
 async function armAutoInference(announce = false): Promise<void> {
@@ -176,11 +171,6 @@ async function armAutoInference(announce = false): Promise<void> {
 
 async function runScheduledAutoInference(jobIndex: number): Promise<void> {
   autoInferenceTimer = undefined;
-  if (minerPickerBusy && autoInferenceEligible()) {
-    autoInferenceTimer = setTimeout(() => { void runScheduledAutoInference(jobIndex); }, 5_000);
-    autoInferenceTimer.unref();
-    return;
-  }
   if (!autoInferenceEligible() || busy || faucetBusy || pendingDirectRequest || pendingFaucetId || pendingFaucetRetry) {
     if (autoInferenceEligible()) {
       try {
@@ -216,19 +206,21 @@ async function runScheduledAutoInference(jobIndex: number): Promise<void> {
     return;
   }
 
-  let direct;
+  busy = true;
+  let miner: PickedTestnetMiner;
   let escrowRaw: bigint;
   let address: string;
   let balance: Awaited<ReturnType<typeof accountBalance>>;
   try {
-    direct = directMinerConfiguration();
-    escrowRaw = flopToRaw(direct.maxFlop);
+    miner = await selectTestnetMiner(config.FLOP_DIRECT_MAX_FLOP);
+    escrowRaw = flopToRaw(miner.maxFlop);
     if (schedule.spentRaw && BigInt(schedule.spentRaw) + escrowRaw > dailyAutoEscrowCap) {
       schedule.stopped = true;
       schedule.stoppedReason = 'daily_cap';
       job.status = 'skipped';
       await saveTodaySchedule(schedule);
-      await notifyAutoInference(`Automatic inference stopped for today: the remaining daily escrow budget is below the configured ${direct.maxFlop} FLOP session amount. Daily escrow cap is 17.5 FLOP.`);
+      await notifyAutoInference(`Automatic inference stopped for today: the remaining daily escrow budget is below the selected ${miner.maxFlop} FLOP session amount. Daily escrow cap is 17.5 FLOP.`);
+      busy = false;
       return;
     }
     if (escrowRaw < 3_500_000_000_000_000_000n) {
@@ -236,7 +228,8 @@ async function runScheduledAutoInference(jobIndex: number): Promise<void> {
       schedule.stoppedReason = 'configuration';
       job.status = 'skipped';
       await saveTodaySchedule(schedule);
-      await notifyAutoInference(`Automatic inference stopped for today: configured escrow is ${direct.maxFlop} FLOP, below the 3.5 FLOP minimum requested for scheduled Testnet sessions. Update FLOP_DIRECT_MAX_FLOP to at least 3.5.`);
+      await notifyAutoInference(`Automatic inference stopped for today: the selected escrow is ${miner.maxFlop} FLOP, below the 3.5 FLOP minimum for scheduled Testnet sessions. Update FLOP_DIRECT_MAX_FLOP to at least 3.5.`);
+      busy = false;
       return;
     }
     address = await walletAddress();
@@ -246,7 +239,8 @@ async function runScheduledAutoInference(jobIndex: number): Promise<void> {
     schedule.stoppedReason = 'balance_check_failed';
     job.status = 'skipped';
     await saveTodaySchedule(schedule);
-    await notifyAutoInference(`Automatic inference stopped for today because wallet or miner checks failed: ${message(error)}`);
+    await notifyAutoInference(`Automatic inference stopped for today because wallet or offer-based miner selection failed: ${message(error)}`);
+    busy = false;
     return;
   }
 
@@ -257,7 +251,8 @@ async function runScheduledAutoInference(jobIndex: number): Promise<void> {
     schedule.stoppedReason = 'low_balance';
     job.status = 'skipped';
     await saveTodaySchedule(schedule);
-    await notifyAutoInference(`Automatic inference stopped for today: wallet free balance is ${rawToFlop(freeRaw)} FLOP; this session needs ${direct.maxFlop} FLOP escrow plus about 0.02 FLOP for network fees. Fund the wallet, then use /resume to continue remaining slots.`);
+    await notifyAutoInference(`Automatic inference stopped for today: wallet free balance is ${rawToFlop(freeRaw)} FLOP; this session needs ${miner.maxFlop} FLOP escrow plus about 0.02 FLOP for network fees. Fund the wallet, then use /resume to continue remaining slots.`);
+    busy = false;
     return;
   }
 
@@ -269,10 +264,10 @@ async function runScheduledAutoInference(jobIndex: number): Promise<void> {
     await saveTodaySchedule(schedule);
   } catch (error) {
     await notifyAutoInference(`Automatic inference stopped because its anti-duplicate schedule could not be saved: ${message(error)}`);
+    busy = false;
     return;
   }
   autoInferenceRunning = true;
-  busy = true;
   let activityId: string | undefined;
   let outcome: 'settled' | 'pending' | 'failed' = 'failed';
   let failure: string | undefined;
@@ -280,9 +275,9 @@ async function runScheduledAutoInference(jobIndex: number): Promise<void> {
   let settleTx: string | undefined;
   const prompt = randomPrompt();
   try {
-    activityId = await recordInferenceStarted('direct-miner-auto', direct.model);
-    await notifyAutoInference(`Scheduled wallet inference starting on Testnet. Miner: ${direct.miner}. Escrow: ${direct.maxFlop} FLOP plus fees. Prompt: ${prompt}`);
-    const result = await runDirectMinerInference(prompt, 'testnet');
+    activityId = await recordInferenceStarted('paid-offer-auto', miner.model);
+    await notifyAutoInference(`Scheduled paid Testnet inference starting via signed offer. Selected miner: ${miner.miner} via ${miner.source}. Escrow: ${miner.maxFlop} FLOP plus fees. Prompt: ${prompt}`);
+    const result = await runDirectMinerInference(prompt, miner);
     channel = result.channel;
     settleTx = result.settle_tx;
     outcome = settleTx ? 'settled' : 'pending';
@@ -290,7 +285,7 @@ async function runScheduledAutoInference(jobIndex: number): Promise<void> {
       schedule.stopped = true;
       schedule.stoppedReason = 'unresolved';
     }
-    await notifyAutoInference(`Scheduled inference ${outcome === 'settled' ? 'settled' : 'has an unresolved settlement; no retry will be submitted'} on Testnet.\n${result.reply?.slice(0, 1800) ?? 'No reply text returned.'}\nMiner: ${result.miner ?? direct.miner}${channel ? `\nChannel: ${channel}` : ''}${settleTx ? `\nSettlement: ${settleTx}` : ''}${outcome === 'pending' ? '\nAutomatic inference is stopped for today. Inspect the channel before retrying.' : ''}`);
+    await notifyAutoInference(`Scheduled paid Testnet inference ${outcome === 'settled' ? 'settled' : 'has an unresolved settlement; no retry will be submitted'} via signed offer.\n${result.reply?.slice(0, 1800) ?? 'No reply text returned.'}\nMiner: ${result.miner ?? miner.miner}${channel ? `\nChannel: ${channel}` : ''}${settleTx ? `\nSettlement: ${settleTx}` : ''}${outcome === 'pending' ? '\nAutomatic inference is stopped for today. Inspect the channel before retrying.' : ''}`);
   } catch (error) {
     failure = message(error);
     if (/\bchannel\b\s*:?\s*0x[0-9a-f]{16,}/i.test(failure) || /outcome (?:is )?unknown|unconfirmed|inspect finalized channel/i.test(failure)) {
@@ -343,105 +338,42 @@ function rawToFlop(raw: bigint): string {
   return fraction ? `${whole}.${fraction}` : whole.toString();
 }
 
+bot.command('models', async (ctx) => {
+  if (!config.FLOP_TESTNET_BROKER_KEY) {
+    return ctx.reply('No Testnet broker key is configured. Run `npm run setup` and select the free route first.');
+  }
+  try {
+    const models = await discoverTestnetBrokerModels(config.FLOP_TESTNET_BROKER_KEY);
+    await ctx.reply(`Available free Testnet broker models:\n${models.map((model) => `• ${model}`).join('\n')}\n\nSelected model: ${config.FLOP_TESTNET_MODEL ?? 'not configured'}. Free trial calls are unscored.`);
+  } catch (error) {
+    await ctx.reply(`Could not discover Testnet broker models: ${message(error)}`);
+  }
+});
+
 bot.command('route', async (ctx) => {
   const requested = ctx.match.trim().toLowerCase();
   if (!requested) {
     return ctx.reply(`Inference route: ${inferenceRoute}. Choose a route:`, {
       reply_markup: new InlineKeyboard()
-        .text(`${networkLabel()} Gateway`, 'route:set:gateway')
-        .text('Direct Miner', 'route:set:miner'),
+        .text('Free trial (unscored)', 'route:set:free')
+        .text('Paid (signed offer)', 'route:set:paid'),
     });
   }
-  if (requested !== 'gateway' && requested !== 'miner') return ctx.reply('Usage: /route gateway or /route miner');
-  inferenceRoute = requested;
-  await ctx.reply(`Inference route set to ${inferenceRoute}.`);
+  if (requested === 'gateway') inferenceRoute = 'free';
+  else if (requested === 'miner') inferenceRoute = 'paid';
+  else if (requested === 'free' || requested === 'paid') inferenceRoute = requested;
+  else return ctx.reply('Usage: /route free or /route paid');
+  await ctx.reply(`Testnet inference route set to ${inferenceRoute === 'free' ? 'free trial (unscored)' : 'paid, signed-offer inference'}.`);
   void armAutoInference();
 });
 
-bot.callbackQuery(/^route:set:(gateway|miner)$/, async (ctx) => {
-  inferenceRoute = ctx.match[1] as 'gateway' | 'miner';
+bot.callbackQuery(/^route:set:(free|paid)$/, async (ctx) => {
+  inferenceRoute = ctx.match[1] as 'free' | 'paid';
   setupComplete = true;
-  await ctx.answerCallbackQuery({ text: `Route set to ${inferenceRoute}.` });
-  await ctx.editMessageText(`Inference route set to ${inferenceRoute === 'gateway' ? `${inferenceNetwork} gateway` : 'Direct Miner'}. Network commands use ${inferenceNetwork}.`);
+  await ctx.answerCallbackQuery({ text: `Testnet route set to ${inferenceRoute}.` });
+  await ctx.editMessageText(`Testnet inference route set to ${inferenceRoute === 'free' ? 'free, unscored broker trial' : 'paid, signed-offer routing'}. Wallet and status commands use ${inferenceNetwork}.`);
   void armAutoInference(true);
 });
-
-bot.command('miner', async (ctx) => {
-  const requested = ctx.match.trim().toLowerCase();
-  if (inferenceNetwork !== 'testnet') return ctx.reply('The miner picker is Testnet-only. Switch to Testnet before selecting a new miner.');
-  if (inferenceRoute !== 'miner') return ctx.reply('Choose Direct Miner with /route miner before changing the miner.');
-  if (minerPickerBusy) return ctx.reply('A miner selection is already in progress.');
-  if (busy || pendingDirectRequest) return ctx.reply('Wait for the current inference request to finish before changing miners.');
-  if (requested === 'new') {
-    await ctx.reply('Fetching an available Testnet miner…');
-    return chooseNewTelegramMiner(ctx.chat.id);
-  }
-  if (requested && requested !== 'configured') return ctx.reply('Usage: /miner or /miner new');
-
-  let current;
-  try {
-    current = directMinerConfiguration();
-  } catch {
-    current = undefined;
-  }
-  const savedDescription = current
-    ? `Current miner: ${current.miner}\nModel: ${current.model}\nEndpoint: ${current.endpoint}\nEscrow: ${current.maxFlop} FLOP.`
-    : 'No complete miner is currently configured.';
-  await ctx.reply(`${savedDescription}\nChoose whether to keep it or fetch a new available Testnet miner.`, {
-    reply_markup: new InlineKeyboard()
-      .text('Keep configured miner', 'miner:pick:keep')
-      .text('Pick new miner', 'miner:pick:new'),
-  });
-});
-
-bot.callbackQuery(/^miner:pick:keep$/, async (ctx) => {
-  await ctx.answerCallbackQuery({ text: 'Keeping the configured miner.' });
-  await ctx.editMessageText('Keeping the configured Direct Miner.');
-});
-
-bot.callbackQuery(/^miner:pick:new$/, async (ctx) => {
-  if (inferenceNetwork !== 'testnet' || inferenceRoute !== 'miner') {
-    await ctx.answerCallbackQuery({ text: 'Select Testnet and Direct Miner first.', show_alert: true });
-    return;
-  }
-  if (minerPickerBusy) {
-    await ctx.answerCallbackQuery({ text: 'A miner selection is already in progress.', show_alert: true });
-    return;
-  }
-  if (busy || pendingDirectRequest) {
-    await ctx.answerCallbackQuery({ text: 'Wait for the current inference request to finish.', show_alert: true });
-    return;
-  }
-  await ctx.answerCallbackQuery({ text: 'Fetching an available Testnet miner.' });
-  await ctx.editMessageText('Fetching a new miner from the Testnet picker…');
-  await chooseNewTelegramMiner(ctx.chat?.id ?? config.TELEGRAM_OWNER_ID);
-});
-
-async function chooseNewTelegramMiner(chatId: number): Promise<void> {
-  if (minerPickerBusy || busy || pendingDirectRequest) {
-    await bot.api.sendMessage(chatId, 'Wait for the current inference or miner selection to finish first.');
-    return;
-  }
-  minerPickerBusy = true;
-  try {
-    const miner = await pickTestnetMiner();
-    if (inferenceNetwork !== 'testnet' || inferenceRoute !== 'miner') {
-      throw new Error('Network or route changed during selection. Choose Testnet and Direct Miner, then try again.');
-    }
-    await savePickedTestnetMiner(miner);
-    config.FLOP_DIRECT_MINER_SS58 = miner.miner;
-    config.FLOP_DIRECT_MODEL = miner.model;
-    config.FLOP_DIRECT_ENDPOINT = miner.endpoint;
-    config.FLOP_DIRECT_MAX_FLOP = miner.maxFlop;
-    config.FLOP_DIRECT_AUTH_TOKEN_ENV = undefined;
-    await bot.api.sendMessage(chatId, `New Testnet miner saved to .env and selected for this bot run.\nMiner: ${miner.miner}\nModel: ${miner.model}\nEndpoint: ${miner.endpoint}\nEscrow: ${miner.maxFlop} FLOP.\nDaily automation will use it for future scheduled sessions. Confirm your wallet has enough funds before the next run.`);
-    await armAutoInference(true);
-  } catch (error) {
-    await bot.api.sendMessage(chatId, `Could not select a new Testnet miner: ${message(error)}`);
-  } finally {
-    minerPickerBusy = false;
-  }
-}
 
 bot.command('pause', async (ctx) => {
   paused = true;
@@ -452,7 +384,7 @@ bot.command('pause', async (ctx) => {
 bot.command('resume', async (ctx) => {
   paused = false;
   let autoStatus = '';
-  if (config.FLOP_AUTO_INFER_ENABLED && setupComplete && inferenceNetwork === 'testnet' && inferenceRoute === 'miner') {
+  if (config.FLOP_AUTO_INFER_ENABLED && setupComplete && inferenceRoute === 'paid') {
     try {
       const schedule = await getTodaySchedule();
       if (schedule.stoppedReason === 'low_balance' || schedule.stoppedReason === 'balance_check_failed') {
@@ -483,10 +415,13 @@ bot.command('status', async (ctx) => {
 bot.command('wallet', async (ctx) => {
   try {
     if (!(await hasKeystore())) {
-      return ctx.reply('No wallet keystore found. Create it locally with `npm.cmd run wallet:new`, then back up the encrypted keystore and its password securely.', { parse_mode: 'Markdown' });
+      return ctx.reply('No usable wallet is configured. Run `npm run setup` and select the paid route to configure one.');
     }
+    const keyPath = config.FLOP_DID_KEYSTORE_PATH ?? config.FLOP_KEYSTORE_PATH;
+    const password = config.FLOP_KEY_PASSWORD;
+    if (!keyPath || !password) return ctx.reply('Wallet password is not configured. Run `npm run setup` and select the paid route.');
     const address = await walletAddress();
-    const identity = await inspectAgentIdentity(config.FLOP_DID_KEYSTORE_PATH ?? config.FLOP_KEYSTORE_PATH, config.FLOP_KEY_PASSWORD);
+    const identity = await inspectAgentIdentity(keyPath, password);
     await ctx.reply(`Agent DID:\n${identity.did}\n\nFLOP address:\n${address}\n\nThis command never displays private keys or recovery phrases.`);
   } catch (error) {
     await ctx.reply(`Could not read the wallet address: ${message(error)}`);
@@ -719,7 +654,7 @@ function extractFaucetRetryDelay(cliError: ReturnType<typeof extractCliError>, o
 bot.command('balance', async (ctx) => {
   try {
     if (!(await hasKeystore())) {
-      return ctx.reply('No wallet keystore found. Create it locally with `npm.cmd run wallet:new`, then use /balance.', { parse_mode: 'Markdown' });
+      return ctx.reply('No usable wallet is configured. Run `npm run setup` and select the paid route to configure one.');
     }
     const address = await walletAddress();
     const balance = await accountBalance(address, inferenceNetwork);
@@ -740,10 +675,11 @@ bot.command('stats', async (ctx) => {
     await ctx.reply([
       'Inference requests recorded on this bot',
       `Attempts: ${stats.attempts}`,
-      `Finalized settled sessions (scoring-phase eligibility is set by FLOP): ${stats.settled}`,
+      `Paid offer sessions with settlement reported (scoring eligibility is set by FLOP): ${stats.settled}`,
       `Failed sessions: ${stats.failed}`,
       `Pending settlement or interrupted: ${stats.pending}`,
-      `Gateway responses without wallet settlement evidence: ${stats.nonqualifying}`,
+      `Free Testnet trial calls (free, unscored): ${stats.freeUnscored}`,
+      `Legacy nonqualifying gateway responses: ${stats.nonqualifying}`,
       `Last started: ${stats.lastStartedAt ?? 'never'}`,
     ].join('\n'));
   } catch (error) {
@@ -758,42 +694,41 @@ bot.command('infer', async (ctx) => {
   if (paused) return ctx.reply('FLOPPY is paused. Use /resume first.');
   if (busy) return ctx.reply('FLOPPY is handling another request. Try again shortly.');
 
-  if (inferenceRoute === 'miner') {
-    let direct;
-    try {
-      direct = directMinerConfiguration();
-    } catch (error) {
-      return ctx.reply(message(error));
+  if (inferenceRoute === 'paid') {
+    if (!(await hasKeystore())) {
+      return ctx.reply('Paid inference requires a wallet. Run `npm run setup` and select the paid route to configure one.');
     }
     busy = true;
-    const id = randomUUID();
-    pendingDirectRequest = { id, prompt, network: inferenceNetwork };
-    return ctx.reply(
-      `Direct Miner request to ${direct.miner} on ${inferenceNetwork}. Escrow: ${direct.maxFlop} FLOP. A cooperative close pays the miner the full escrow; chain fees are additional. Continue?`,
-      { reply_markup: new InlineKeyboard().text('Confirm spend', `direct:confirm:${id}`).text('Cancel', `direct:cancel:${id}`) },
-    );
+    try {
+      const miner = await selectTestnetMiner(config.FLOP_DIRECT_MAX_FLOP);
+      const id = randomUUID();
+      pendingDirectRequest = { id, prompt, miner };
+      return await ctx.reply(
+        `Paid Testnet inference via signed offer. ${miner.source} selected ${miner.miner} (${miner.model}). FLOPPY verified a current signed offer and a fresh readiness proof for that miner before confirmation. Escrow: ${miner.maxFlop} FLOP; a cooperative close can pay the full escrow, and chain fees are additional. Confirm spend?`,
+        { reply_markup: new InlineKeyboard().text('Confirm spend', `direct:confirm:${id}`).text('Cancel', `direct:cancel:${id}`) },
+      );
+    } catch (error) {
+      busy = false;
+      return ctx.reply(`Could not select an eligible Testnet miner for paid inference: ${message(error)}`);
+    }
   }
 
+  if (!config.FLOP_TESTNET_BROKER_KEY || !config.FLOP_TESTNET_MODEL) {
+    return ctx.reply('The free Testnet trial is not configured. Run `npm run setup` and select the free route.');
+  }
   busy = true;
   let activityId: string | undefined;
-  let outcome: 'settled' | 'pending' | 'failed' | 'nonqualifying' = 'failed';
+  let outcome: 'settled' | 'pending' | 'failed' | 'nonqualifying' | 'free' = 'failed';
   let failure: string | undefined;
   try {
-    activityId = await recordInferenceStarted('gateway', 'credential-selected-model');
-    const selectedNetwork = inferenceNetwork;
-    await ctx.reply(`Submitting once to the FLOP ${selectedNetwork} gateway. Model and network-specific credential are read from the configured local credential file. Cost ceiling: ${config.FLOP_GATEWAY_MAX_COST} FLOP.`);
-    const result = await runGatewayInference(prompt, selectedNetwork);
-    outcome = 'nonqualifying';
-    await ctx.reply(`FLOP inference result (gateway response; no wallet settlement was verified, so this is not counted as qualifying activity):\n${result.slice(0, 3300)}`);
+    activityId = await recordInferenceStarted('testnet-broker-free', config.FLOP_TESTNET_MODEL);
+    await ctx.reply(`Starting a free Testnet broker trial with ${config.FLOP_TESTNET_MODEL}. This call is free and unscored.`);
+    const result = await runTestnetBrokerInference(config.FLOP_TESTNET_BROKER_KEY, config.FLOP_TESTNET_MODEL, prompt);
+    outcome = 'free';
+    await ctx.reply(`Free Testnet trial result (FREE · UNSCORED · not eligible for paid inference scoring):\n${result.slice(0, 3300)}`);
   } catch (error) {
     failure = message(error);
-    if (failure.toLowerCase().includes('outcome is unknown') || failure.toLowerCase().includes('settlement outcome is unknown')) {
-      outcome = 'pending';
-    }
-    const routeLabel = outcome === 'pending'
-      ? 'FLOP inference outcome is unresolved and recorded as pending'
-      : `FLOP ${inferenceNetwork} gateway request failed`;
-    await ctx.reply(`${routeLabel}: ${failure}`);
+    await ctx.reply(`Free, unscored Testnet broker request failed: ${failure}`);
   } finally {
     if (activityId) {
       try {
@@ -808,22 +743,22 @@ bot.command('infer', async (ctx) => {
 
 bot.callbackQuery(/^direct:cancel:(.+)$/, async (ctx) => {
   if (!pendingDirectRequest || ctx.match[1] !== pendingDirectRequest.id) {
-    return ctx.answerCallbackQuery({ text: 'This direct request is no longer active.' });
+    return ctx.answerCallbackQuery({ text: 'This paid request is no longer active.' });
   }
   pendingDirectRequest = undefined;
   busy = false;
-  await ctx.answerCallbackQuery({ text: 'Direct request cancelled.' });
+  await ctx.answerCallbackQuery({ text: 'Paid request cancelled.' });
   await ctx.editMessageReplyMarkup();
-  await ctx.reply('Direct Miner request cancelled. No transaction was submitted.');
+  await ctx.reply('Paid Testnet request cancelled. No transaction was submitted.');
 });
 
 bot.callbackQuery(/^direct:confirm:(.+)$/, async (ctx) => {
   const pending = pendingDirectRequest;
   if (!pending || ctx.match[1] !== pending.id) {
-    return ctx.answerCallbackQuery({ text: 'This direct request is no longer active.' });
+    return ctx.answerCallbackQuery({ text: 'This paid request is no longer active.' });
   }
   pendingDirectRequest = undefined;
-  await ctx.answerCallbackQuery({ text: 'Submitting the approved direct request.' });
+  await ctx.answerCallbackQuery({ text: 'Submitting the approved paid Testnet request via signed offer.' });
   await ctx.editMessageReplyMarkup();
 
   let activityId: string | undefined;
@@ -832,10 +767,9 @@ bot.callbackQuery(/^direct:confirm:(.+)$/, async (ctx) => {
   let channel: string | undefined;
   let settleTx: string | undefined;
   try {
-    const direct = directMinerConfiguration();
-    activityId = await recordInferenceStarted('direct-miner', direct.model);
-    await ctx.reply(`Submitting once to miner ${direct.miner} on ${pending.network} with ${direct.maxFlop} FLOP escrow.`);
-    const result = await runDirectMinerInference(pending.prompt, pending.network);
+    activityId = await recordInferenceStarted('paid-offer', pending.miner.model);
+    await ctx.reply(`Submitting once to the selected Testnet miner ${pending.miner.miner} via signed offer. Escrow: ${pending.miner.maxFlop} FLOP plus fees.`);
+    const result = await runDirectMinerInference(pending.prompt, pending.miner);
     channel = result.channel;
     settleTx = result.settle_tx;
     outcome = result.settle_tx ? 'settled' : 'pending';
@@ -845,11 +779,11 @@ bot.callbackQuery(/^direct:confirm:(.+)$/, async (ctx) => {
       result.verified_turns !== undefined ? `Verified turns: ${result.verified_turns}` : undefined,
       result.settle_tx ? `Settlement: ${result.settle_tx}` : 'Settlement transaction was not reported; inspect channel state before retrying.',
     ].filter(Boolean).join('\n');
-    await ctx.reply(`Direct Miner reply${outcome === 'settled' ? ' (settlement reported)' : ' (settlement pending)'}:\n${(result.reply ?? 'The CLI returned no reply text.').slice(0, 2500)}\n\n${details}`);
+    await ctx.reply(`Paid Testnet inference${outcome === 'settled' ? ' (settlement reported)' : ' (settlement pending)'}:\n${(result.reply ?? 'The CLI returned no reply text.').slice(0, 2500)}\n\n${details}`);
   } catch (error) {
     failure = message(error);
     if (/\bchannel\b\s*:?\s*0x[0-9a-f]{16,}/i.test(failure) || /inspect finalized channel|recovery:/i.test(failure)) outcome = 'pending';
-    await ctx.reply(`${outcome === 'pending' ? 'Direct Miner result may be unresolved; inspect the reported channel before retrying' : 'Direct Miner request failed'}: ${failure}`);
+    await ctx.reply(`${outcome === 'pending' ? 'Paid Testnet result may be unresolved; inspect the reported channel before retrying' : 'Paid Testnet request failed'}: ${failure}`);
   } finally {
     if (activityId) {
       try {
@@ -891,7 +825,10 @@ function message(error: unknown): string {
       const sanitized = config.FLOP_KEY_PASSWORD
         ? output.replaceAll(config.FLOP_KEY_PASSWORD, '[redacted]')
         : output;
-      return sanitized.replace(/(bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[redacted]').slice(0, 1000);
+      const redacted = config.FLOP_TESTNET_BROKER_KEY
+        ? sanitized.replaceAll(config.FLOP_TESTNET_BROKER_KEY, '[redacted]')
+        : sanitized;
+      return redacted.replace(/(bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[redacted]').slice(0, 1000);
     }
     if (processError.code === null || processError.code === 'null') {
       const signal = typeof processError.signal === 'string' ? ` by ${processError.signal}` : '';
