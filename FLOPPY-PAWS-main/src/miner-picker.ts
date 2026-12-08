@@ -1,4 +1,5 @@
-const pickerUrl = 'https://live.138-201-203-184.sslip.io/pick';
+const pickerUrl = process.env.FLOP_PICKER_URL || 'https://live.138-201-203-184.sslip.io/pick';
+const gpuparkPickerUrl = 'https://gpupark.xyz/pick';
 const flopMeshLiveUrl = 'https://flopmesh.com/live';
 const flopMeshIndexerUrl = 'https://flopmesh.com';
 export const TESTNET_DIRECT_MODEL = 'qwen/qwen3-8b';
@@ -25,8 +26,10 @@ export async function pickTestnetMiner(targetFlop = '3.5'): Promise<PickedTestne
       signal: AbortSignal.timeout(15_000),
     });
   } catch (error) {
-    const detail = error instanceof Error ? ` ${error.message}` : '';
-    throw new Error(`Could not reach the Testnet miner picker.${detail}`);
+    const fbUrl = new URL(gpuparkPickerUrl);
+    fbUrl.searchParams.set('model', TESTNET_DIRECT_MODEL);
+    fbUrl.searchParams.set('flop', targetFlop);
+    response = await fetch(fbUrl, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(15_000) }).catch(() => { const detail = error instanceof Error ? ` ${error.message}` : ''; throw new Error(`Could not reach Testnet miner pickers.${detail}`); });
   }
   if (!response.ok) throw new Error(`Testnet miner picker returned HTTP ${response.status}.`);
 
