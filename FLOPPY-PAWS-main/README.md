@@ -33,6 +33,12 @@ npm install @flop-labs/cli@latest @flop-labs/sdk@latest
 
 The update changes `package.json`, `package-lock.json`, and installed packages. After it succeeds, choose **Restart now** in Telegram to start `npm run dev` with the updated packages; the bot confirms when it is back online. You can choose **Later** and restart from the terminal instead. The failed inference is never automatically retried; send `/start` after restart and retry it yourself.
 
+To manually update the FLOP CLI and SDK from the project root at any time, run:
+
+```powershell
+npm install @flop-labs/cli@latest @flop-labs/sdk@latest
+```
+
 ## Install and set up
 
 Run these commands from the cloned project directory:
@@ -98,7 +104,8 @@ For a production-style compiled launch, run `npm run build` followed by `npm sta
 - `/models` — discover and display available models from the Testnet broker catalog.
 - `/infer <prompt>` — send a prompt through the selected route. Paid inference requires per-request spend confirmation.
 - `/network [testnet|devnet]` — select the network for wallet, faucet, balance, and status commands.
-- `/faucet` — request funds on the selected network; requires a wallet and local signing confirmation.
+- `/faucet` — request funds on the selected network; requires a wallet and local signing confirmation. After 10 queue-full refusals that confirm nothing was paid, the bot asks before continuing retries every 20 seconds.
+- `/faucet stop` — stop an approved background retry loop.
 - `/balance` — read the configured wallet balance on the selected network.
 - `/status` — show CLI status for the selected network.
 - `/wallet` — show the configured DID and public wallet address.
@@ -115,3 +122,4 @@ When `FLOP_AUTO_INFER_ENABLED=true`, FLOPPY can schedule 3–5 random paid Testn
 - Paid offer-based inference spends from the Testnet wallet. Signed-offer routing does not fall back to force-open, but a cooperative close can pay the full escrow. Fees are quoted before confirmation, can be significant, and can change before inclusion; keep the required safety margin available.
 - An offer may be unavailable even when the picker returns a miner. Review the confirmation details and do not retry an unresolved channel until you inspect its state.
 - Testnet and Devnet can have different faucet rules, RPC availability, and wallet balances. The inference routes described here are Testnet-only.
+- Approved background faucet retries submit a new request only after a confirmed queue-full refusal supplies the next nonce. If the CLI reports an unknown or processing outcome, the bot reconciles that same claim and does not issue another request until the outcome is resolved. Retries stop when the faucet accepts/processes a claim or reports a different refusal; use `/faucet stop` to cancel.

@@ -23,7 +23,23 @@ let pendingBotRestart: { id: string; chatId: number } | undefined;
 let faucetBusy = false;
 let pendingFaucetId: string | undefined;
 let pendingFaucetNetwork: GatewayNetwork | undefined;
-let pendingFaucetRetry: { id: string; address: string; nonce: string; chatId: number; network: GatewayNetwork; attempts: number; mode: 'unknown' | 'refused'; delaySeconds: number; timer: NodeJS.Timeout } | undefined;
+type FaucetRetryMode = 'unknown' | 'refused';
+type PendingFaucetRetry = {
+  id: string;
+  address: string;
+  nonce: string;
+  chatId: number;
+  network: GatewayNetwork;
+  attempts: number;
+  mode: FaucetRetryMode;
+  delaySeconds: number;
+  keepTrying: boolean;
+  awaitingApproval: boolean;
+  stopRequested?: boolean;
+  requestInProgress?: boolean;
+  timer?: NodeJS.Timeout;
+};
+let pendingFaucetRetry: PendingFaucetRetry | undefined;
 let inferenceNetwork: GatewayNetwork = 'testnet';
 let inferenceRoute: 'free' | 'paid' = config.FLOP_INFERENCE_ROUTE;
 let pendingDirectRequest: { id: string; prompt: string; miner: FeeQuotedTestnetMiner } | undefined;
@@ -74,7 +90,8 @@ bot.command('help', async (ctx) => {
     `FLOPPY · active network: ${inferenceNetwork}`,
     '/status — check the selected network',
     '/wallet — show the configured wallet address (never its keys)',
-    '/faucet — request funds on the selected network',
+    '/faucet — request funds on the selected network; after 10 confirmed queue-full refusals, approve background retries',
+    '/faucet stop — stop an approved background faucet retry loop',
     '/balance — show the balance on the selected network',
     '/stats — show inference request counts',
     '/pause — disable inference actions',
@@ -665,6 +682,14 @@ bot.command('wallet', async (ctx) => {
 });
 
 bot.command('faucet', async (ctx) => {
+  if (ctx.match.trim().toLowerCase() === 'stop') {
+    if (!pendingFaucetRetry) {
+      return ctx.reply('There is no approved background faucet retry to stop.');
+    }
+    const result = await requestStopFaucetContinuation();
+    return ctx.reply(result);
+  }
+  if (ctx.match.trim()) return ctx.reply('Usage: /faucet or /faucet stop');
   if (faucetBusy) return ctx.reply('A faucet request is already being processed.');
   if (!config.FLOP_DID) return ctx.reply('No agent DID is configured. Run `npm run setup` in the local terminal to create or select an Ed25519 identity first.');
   if (!(await hasKeystore())) return ctx.reply('No agent identity keystore found. Run `npm run setup` in the local terminal first.');
@@ -737,67 +762,205 @@ bot.callbackQuery(/^faucet:confirm:(.+)$/, async (ctx) => {
   }
 });
 
+bot.callbackQuery(/^faucet:continue:(approve|cancel):(.+)$/, async (ctx) => {
+  const [action, id] = ctx.match.slice(1);
+  const pending = pendingFaucetRetry;
+  if (!pending || pending.id !== id || pending.chatId !== ctx.chat?.id
+    || !pending.awaitingApproval || pending.mode !== 'refused') {
+    return ctx.answerCallbackQuery({ text: 'This faucet continuation request is no longer active.' });
+  }
+  if (action === 'cancel') {
+    await stopFaucetContinuation();
+    await ctx.answerCallbackQuery({ text: 'Background retries cancelled.' });
+    await ctx.editMessageReplyMarkup();
+    return ctx.reply('Background faucet retries cancelled. No further request was sent.');
+  }
+
+  const approved: PendingFaucetRetry = {
+    ...pending,
+    keepTrying: true,
+    awaitingApproval: false,
+    delaySeconds: 20,
+    timer: undefined,
+  };
+  pendingFaucetRetry = approved;
+  await ctx.answerCallbackQuery({ text: 'Background faucet retries approved.' });
+  await ctx.editMessageReplyMarkup();
+  await persistFaucetRetry(approved);
+  if (pendingFaucetRetry !== approved) {
+    await clearPersistedFaucetRetry();
+    return ctx.reply('Background faucet retries were stopped before the first retry was scheduled.');
+  }
+  scheduleFaucetRetry(approved, 20);
+  await ctx.reply('Approved. Every 20 seconds I’ll submit a new faucet request using the next nonce supplied by the faucet. I will not reuse a nonce after a confirmed queue-full refusal. If the CLI reports an unknown/processing outcome, I’ll reconcile that same request instead of submitting another. Send `/faucet stop` at any time to cancel.');
+});
+
 async function queueFaucetReconciliation(chatId: number, address: string, nonce: string, network: GatewayNetwork, detail: string, mode: 'unknown' | 'refused', delaySeconds = 300): Promise<void> {
   if (pendingFaucetRetry) clearTimeout(pendingFaucetRetry.timer);
   const id = randomUUID();
   const delay = mode === 'unknown' ? 300 : Math.max(1, Math.min(delaySeconds, 3600));
   const timer = setTimeout(() => { void reconcileFaucet(chatId, id); }, delay * 1000);
-  pendingFaucetRetry = { id, address, nonce, chatId, network, attempts: 0, mode, delaySeconds: delay, timer };
+  pendingFaucetRetry = {
+    id,
+    address,
+    nonce,
+    chatId,
+    network,
+    attempts: 0,
+    mode,
+    delaySeconds: delay,
+    keepTrying: false,
+    awaitingApproval: false,
+    timer,
+  };
   await persistFaucetRetry(pendingFaucetRetry);
   const notice = mode === 'unknown'
     ? `${network} faucet result is unknown. I will reconcile the same claim in 5 minutes using nonce ${nonce} and the configured local keystore, for up to 10 attempts.`
-    : `${network} faucet queue is full; the CLI confirmed nothing was paid. I will retry in ${delay} second(s) using the next nonce ${nonce}, for up to 10 attempts.`;
-  await bot.api.sendMessage(chatId, `${notice} If it remains unresolved or busy after 10 attempts, I will stop and ask you to try again later.\n${detail}`);
+    : `${network} faucet queue is full; the CLI confirmed nothing was paid. I will submit a new request in ${delay} second(s) using the next nonce ${nonce}, for up to 10 retries.`;
+  await bot.api.sendMessage(chatId, `${notice}${mode === 'refused' ? ' If the queue is still full after 10 retries, I will ask before continuing in the background.' : ''}\n${detail}`);
+}
+
+function scheduleFaucetRetry(pending: PendingFaucetRetry, delaySeconds: number): void {
+  if (pending.timer) clearTimeout(pending.timer);
+  const delay = Math.max(1, delaySeconds);
+  const timer = setTimeout(() => { void reconcileFaucet(pending.chatId, pending.id); }, delay * 1000);
+  pendingFaucetRetry = { ...pending, delaySeconds: delay, timer };
+}
+
+async function stopFaucetContinuation(): Promise<void> {
+  if (pendingFaucetRetry?.timer) clearTimeout(pendingFaucetRetry.timer);
+  pendingFaucetRetry = undefined;
+  faucetBusy = false;
+  await clearPersistedFaucetRetry();
+}
+
+async function requestStopFaucetContinuation(): Promise<string> {
+  const pending = pendingFaucetRetry;
+  if (!pending) return 'There is no active background faucet retry to stop.';
+  if (pending.requestInProgress || pending.mode === 'unknown') {
+    if (pending.timer) clearTimeout(pending.timer);
+    const stopped: PendingFaucetRetry = {
+      ...pending,
+      keepTrying: false,
+      awaitingApproval: false,
+      stopRequested: true,
+      timer: undefined,
+    };
+    pendingFaucetRetry = stopped;
+    await persistFaucetRetry(stopped);
+    if (!stopped.requestInProgress) scheduleFaucetRetry(stopped, 300);
+    return stopped.requestInProgress
+      ? 'Future background retries stopped. The current request is still in progress; I will report its outcome and will not submit another request.'
+      : 'Future background retries stopped. The claim outcome is unknown, so I will only reconcile that same nonce to avoid accidentally submitting a duplicate.';
+  }
+  await stopFaucetContinuation();
+  return 'Background faucet retries stopped. No request is currently in progress.';
+}
+
+async function askToContinueFaucetRetries(pending: PendingFaucetRetry, detail: string): Promise<void> {
+  const awaitingApproval: PendingFaucetRetry = {
+    ...pending,
+    keepTrying: false,
+    awaitingApproval: true,
+    delaySeconds: 20,
+    timer: undefined,
+  };
+  pendingFaucetRetry = awaitingApproval;
+  await persistFaucetRetry(awaitingApproval);
+  await sendFaucetContinuationApproval(awaitingApproval, detail);
+}
+
+async function sendFaucetContinuationApproval(pending: PendingFaucetRetry, detail: string): Promise<void> {
+  await bot.api.sendMessage(
+    pending.chatId,
+    `The faucet queue is still full after 10 retries. The last response confirmed nothing was paid. Continue sending a new faucet request every 20 seconds, using only the next nonce explicitly supplied by the faucet, until the faucet accepts or processes it? I will not reuse a nonce after a confirmed queue-full refusal.${detail ? `\n${detail}` : ''}`,
+    {
+      reply_markup: new InlineKeyboard()
+        .text('Approve continued retries', `faucet:continue:approve:${pending.id}`)
+        .text('Stop retries', `faucet:continue:cancel:${pending.id}`),
+    },
+  );
 }
 
 async function reconcileFaucet(chatId: number, id: string): Promise<void> {
-  const pending = pendingFaucetRetry;
+  let pending = pendingFaucetRetry;
   if (!pending || pending.id !== id) return;
   pending.attempts += 1;
   await persistFaucetRetry(pending);
+  pending.requestInProgress = true;
   try {
     const result = await requestFaucet(pending.address, pending.network, pending.nonce);
-    pendingFaucetRetry = undefined;
-    await clearPersistedFaucetRetry();
-    faucetBusy = false;
+    if (pendingFaucetRetry?.id === id) {
+      pendingFaucetRetry = undefined;
+      await clearPersistedFaucetRetry();
+      faucetBusy = false;
+    }
     await bot.api.sendMessage(chatId, faucetResultMessage(result));
   } catch (error) {
+    if (pendingFaucetRetry?.id !== id) return;
+    pending = pendingFaucetRetry;
+    pending.requestInProgress = false;
     const cliError = extractCliError(errorOutput(error));
     const output = errorOutput(error);
     if (cliError?.code === 'FAUCET_OUTCOME_UNKNOWN') {
-      if (pending.attempts >= 10) {
+      if (pending.mode === 'unknown' && pending.attempts >= 10) {
+        const keepTrying = pending.keepTrying;
         pendingFaucetRetry = undefined;
         faucetBusy = false;
         await clearPersistedFaucetRetry();
-        await bot.api.sendMessage(chatId, `Faucet outcome is still unknown after 10 reconciliation attempts. Automatic retries have stopped. Try again later, and check the wallet balance before making a new claim.\n${message(error)}`);
+        await bot.api.sendMessage(chatId, `Faucet outcome is still unknown after 10 reconciliation attempts. ${keepTrying ? 'Automatic requests have stopped; do not make a new claim until you check the wallet balance and transaction status.' : 'Automatic retries have stopped.'}\n${message(error)}`);
         return;
       }
       const timer = setTimeout(() => { void reconcileFaucet(chatId, id); }, 5 * 60 * 1000);
-      pendingFaucetRetry = { ...pending, mode: 'unknown', delaySeconds: 300, timer };
+      pendingFaucetRetry = { ...pending, attempts: pending.mode === 'unknown' ? pending.attempts : 0, mode: 'unknown', delaySeconds: 300, timer };
       await persistFaucetRetry(pendingFaucetRetry);
       await bot.api.sendMessage(chatId,
-        `Faucet claim is still unresolved (attempt ${pending.attempts} of 10). I will retry reconciliation with the same nonce in 5 minutes.\n${message(error)}`,
+        `Faucet claim is still unresolved. I will reconcile this same request with the same nonce in 5 minutes; no new claim will be submitted while its outcome is unknown.\n${message(error)}`,
       );
       return;
     }
-    if (pending.mode === 'refused' && isQueueFullRefusal(cliError, output)) {
-      if (pending.attempts >= 10) {
-        pendingFaucetRetry = undefined;
-        faucetBusy = false;
-        await clearPersistedFaucetRetry();
-        await bot.api.sendMessage(chatId, `The faucet queue remained full after 10 retries. Automatic retries have stopped; try again later.\n${message(error)}`);
-        return;
-      }
+    if (isQueueFullRefusal(cliError, output)) {
       const nextNonce = extractNextFaucetNonce(cliError, output);
-      if (nextNonce) {
-        const delaySeconds = extractFaucetRetryDelay(cliError, output);
-        const delay = Math.max(1, Math.min(delaySeconds, 3600));
-        const timer = setTimeout(() => { void reconcileFaucet(chatId, id); }, delay * 1000);
-        pendingFaucetRetry = { ...pending, nonce: nextNonce, mode: 'refused', delaySeconds: delay, timer };
-        await persistFaucetRetry(pendingFaucetRetry);
-        await bot.api.sendMessage(chatId, `Faucet queue is still full (retry ${pending.attempts} of 10). Nothing was paid. I will try the supplied next nonce in ${delay} second(s).\n${message(error)}`);
+      if (!nextNonce) {
+        await stopFaucetContinuation();
+        await bot.api.sendMessage(chatId, `Faucet confirmed the request was refused because the queue is full, but did not provide a usable next nonce. I stopped without generating or reusing a nonce.\n${message(error)}`);
         return;
       }
+
+      const nextAttempt: PendingFaucetRetry = {
+        ...pending,
+        nonce: nextNonce,
+        mode: 'refused',
+        awaitingApproval: false,
+        requestInProgress: false,
+        timer: undefined,
+      };
+      if (nextAttempt.stopRequested) {
+        await stopFaucetContinuation();
+        await bot.api.sendMessage(chatId, `Background retries stopped. The faucet confirmed nothing was paid, and I did not submit the supplied next nonce.\n${message(error)}`);
+        return;
+      }
+      if (nextAttempt.keepTrying) {
+        pendingFaucetRetry = nextAttempt;
+        if (nextAttempt.attempts % 5 === 0) {
+          await bot.api.sendMessage(chatId, `Background faucet retries are still queue-refused (attempt ${nextAttempt.attempts}). Nothing was paid; the next new request will use the faucet-supplied nonce ${nextNonce} in 20 seconds.\n${message(error)}`);
+        }
+        await persistFaucetRetry(nextAttempt);
+        scheduleFaucetRetry(nextAttempt, 20);
+        return;
+      }
+      if (nextAttempt.attempts >= 10) {
+        pendingFaucetRetry = nextAttempt;
+        await askToContinueFaucetRetries(nextAttempt, message(error));
+        return;
+      }
+      const delay = Math.max(1, Math.min(extractFaucetRetryDelay(cliError, output), 3600));
+      nextAttempt.delaySeconds = delay;
+      pendingFaucetRetry = nextAttempt;
+      await persistFaucetRetry(nextAttempt);
+      scheduleFaucetRetry(nextAttempt, delay);
+      await bot.api.sendMessage(chatId, `Faucet queue is still full (retry ${nextAttempt.attempts} of 10). Nothing was paid. I will submit a new request using the supplied next nonce in ${delay} second(s).\n${message(error)}`);
+      return;
     }
     pendingFaucetRetry = undefined;
     await clearPersistedFaucetRetry();
@@ -810,7 +973,19 @@ const faucetRetryPath = join(process.cwd(), '.data', 'faucet-reconciliation.json
 
 async function persistFaucetRetry(pending: NonNullable<typeof pendingFaucetRetry>): Promise<void> {
   await mkdir(join(process.cwd(), '.data'), { recursive: true });
-  await writeFile(faucetRetryPath, JSON.stringify({ id: pending.id, address: pending.address, nonce: pending.nonce, chatId: pending.chatId, network: pending.network, attempts: pending.attempts, mode: pending.mode, delaySeconds: pending.delaySeconds }), {
+  await writeFile(faucetRetryPath, JSON.stringify({
+    id: pending.id,
+    address: pending.address,
+    nonce: pending.nonce,
+    chatId: pending.chatId,
+    network: pending.network,
+    attempts: pending.attempts,
+    mode: pending.mode,
+    delaySeconds: pending.delaySeconds,
+    keepTrying: pending.keepTrying,
+    awaitingApproval: pending.awaitingApproval,
+    stopRequested: pending.stopRequested === true,
+  }), {
     encoding: 'utf8',
     mode: 0o600,
   });
@@ -824,20 +999,64 @@ async function clearPersistedFaucetRetry(): Promise<void> {
 
 async function resumeFaucetReconciliation(): Promise<void> {
   try {
-    const saved = JSON.parse(await readFile(faucetRetryPath, 'utf8')) as { id?: unknown; address?: unknown; nonce?: unknown; chatId?: unknown; network?: unknown; attempts?: unknown; mode?: unknown; delaySeconds?: unknown };
+    const saved = JSON.parse(await readFile(faucetRetryPath, 'utf8')) as {
+      id?: unknown;
+      address?: unknown;
+      nonce?: unknown;
+      chatId?: unknown;
+      network?: unknown;
+      attempts?: unknown;
+      mode?: unknown;
+      delaySeconds?: unknown;
+      keepTrying?: unknown;
+      awaitingApproval?: unknown;
+      stopRequested?: unknown;
+    };
     const savedNetwork = saved.network ?? 'testnet';
     if (typeof saved.id !== 'string' || typeof saved.address !== 'string' || typeof saved.nonce !== 'string'
         || !/^\d+$/.test(saved.nonce) || typeof saved.chatId !== 'number' || !Number.isSafeInteger(saved.chatId)
         || (savedNetwork !== 'testnet' && savedNetwork !== 'devnet')
-        || typeof saved.attempts !== 'number' || !Number.isSafeInteger(saved.attempts) || saved.attempts < 0 || saved.attempts >= 10) {
+        || typeof saved.attempts !== 'number' || !Number.isSafeInteger(saved.attempts) || saved.attempts < 0
+        || (saved.mode !== 'refused' && saved.mode !== 'unknown')
+        || (saved.keepTrying !== undefined && typeof saved.keepTrying !== 'boolean')
+        || (saved.awaitingApproval !== undefined && typeof saved.awaitingApproval !== 'boolean')
+        || (saved.stopRequested !== undefined && typeof saved.stopRequested !== 'boolean')) {
       throw new Error('Saved faucet reconciliation state is invalid.');
     }
+    const mode = saved.mode;
+    const keepTrying = saved.keepTrying === true;
+    const awaitingApproval = saved.awaitingApproval === true;
+    if ((mode === 'unknown' && saved.attempts >= 10) || (awaitingApproval && (keepTrying || mode !== 'refused'))) {
+      throw new Error('Saved faucet continuation state is inconsistent.');
+    }
     faucetBusy = true;
-    const mode = saved.mode === 'refused' ? 'refused' : 'unknown';
-    const delaySeconds = mode === 'unknown' ? 300 : typeof saved.delaySeconds === 'number' ? Math.max(1, Math.min(saved.delaySeconds, 3600)) : 1;
-    const timer = setTimeout(() => { void reconcileFaucet(saved.chatId as number, saved.id as string); }, delaySeconds * 1000);
-    pendingFaucetRetry = { id: saved.id, address: saved.address, nonce: saved.nonce, chatId: saved.chatId, network: savedNetwork, attempts: saved.attempts, mode, delaySeconds, timer };
-    console.log(`Resuming unresolved ${savedNetwork} faucet reconciliation with the same nonce ${saved.nonce}.`);
+    const delaySeconds = awaitingApproval ? 0
+      : mode === 'unknown' ? 300
+        : keepTrying ? 20
+          : typeof saved.delaySeconds === 'number' ? Math.max(1, Math.min(saved.delaySeconds, 3600)) : 1;
+    const restored: PendingFaucetRetry = {
+      id: saved.id,
+      address: saved.address,
+      nonce: saved.nonce,
+      chatId: saved.chatId,
+      network: savedNetwork,
+      attempts: saved.attempts,
+      mode,
+      delaySeconds,
+      keepTrying,
+      awaitingApproval,
+      stopRequested: saved.stopRequested === true,
+    };
+    pendingFaucetRetry = restored;
+    if (awaitingApproval) {
+      await sendFaucetContinuationApproval(restored, 'The bot restarted before you responded.');
+      console.log(`Restored faucet continuation approval prompt for ${savedNetwork}.`);
+      return;
+    }
+    scheduleFaucetRetry(restored, delaySeconds);
+    console.log(keepTrying
+      ? `Resuming approved faucet retries on ${savedNetwork} with the next supplied nonce ${saved.nonce}.`
+      : `Resuming unresolved ${savedNetwork} faucet reconciliation with the same nonce ${saved.nonce}.`);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
       console.error(`Could not resume faucet reconciliation: ${message(error)}`);
