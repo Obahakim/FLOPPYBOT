@@ -53,13 +53,14 @@ async function main(): Promise<void> {
     ? await getBrokerKey(current('FLOP_TESTNET_BROKER_KEY'))
     : undefined;
   const brokerModels = brokerKey ? await discoverTestnetBrokerModels(brokerKey) : undefined;
+  const configuredModel = current('FLOP_TESTNET_MODEL');
   const selectedModel = brokerModels
-    ? await askValue(
-      'Testnet broker model',
-      brokerModels.includes(current('FLOP_TESTNET_MODEL') ?? '') ? current('FLOP_TESTNET_MODEL') : brokerModels[0],
-      (value) => brokerModels.includes(value) ? undefined : `Choose one of the catalog models: ${brokerModels.join(', ')}`,
-    )
+    ? brokerModels.includes(configuredModel ?? '') ? configuredModel : brokerModels[0]
     : undefined;
+  if (brokerModels && !selectedModel) throw new Error('The Testnet broker catalog did not contain a selectable model.');
+  if (selectedModel) {
+    console.log(`Testnet broker model selected: ${selectedModel}${configuredModel === selectedModel ? ' (kept from .env)' : ' (first available in the broker catalog)'}`);
+  }
   const cliEntry = current('FLOP_CLI_ENTRY') ?? join('node_modules', '@flop-labs', 'cli', 'dist', 'cli.js');
 
   let keystorePath: string | undefined;

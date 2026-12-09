@@ -15,8 +15,8 @@
     "wallet:new": "node --env-file=.env node_modules/@flop-labs/cli/dist/cli.js keys generate --type ed25519 --out .data/agent-did.json --password-env FLOP_KEY_PASSWORD"
   },
   "dependencies": {
-    "@flop-labs/cli": "0.11.0",
-    "@flop-labs/sdk": "0.15.1",
+    "@flop-labs/cli": "0.11.1",
+    "@flop-labs/sdk": "0.16.0",
     "@polkadot/keyring": "14.0.3",
     "@polkadot/util-crypto": "14.0.3",
     "dotenv": "16.4.7",

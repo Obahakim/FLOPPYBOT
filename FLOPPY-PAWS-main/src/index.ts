@@ -1,7 +1,10 @@
 import { Bot, InlineKeyboard } from 'grammy';
 import { randomUUID } from 'node:crypto';
+import { execFile, spawn } from 'node:child_process';
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { config } from './config.js';
 import { discoverTestnetBrokerModels, runTestnetBrokerInference } from './broker.js';
 import { inspectAgentIdentity } from './did.js';
@@ -10,8 +13,13 @@ import { inferenceStats, recordInferenceFinished, recordInferenceStarted } from 
 import { getTodaySchedule, lagosDateKey, nextLagosMorning, randomPrompt, saveTodaySchedule, type AutoInferenceDay } from './auto-infer-scheduler.js';
 
 const bot = new Bot(config.TELEGRAM_BOT_TOKEN);
+const execFileAsync = promisify(execFile);
 let paused = false;
 let busy = false;
+let dependencyUpdateRunning = false;
+let dependenciesRequireRestart = false;
+let pendingDependencyUpdate: { id: string; chatId: number } | undefined;
+let pendingBotRestart: { id: string; chatId: number } | undefined;
 let faucetBusy = false;
 let pendingFaucetId: string | undefined;
 let pendingFaucetNetwork: GatewayNetwork | undefined;
@@ -29,6 +37,16 @@ const paidFeeExtraReserve = 20_000_000_000_000_000n;
 
 bot.use(async (ctx, next) => {
   if (ctx.from?.id !== config.TELEGRAM_OWNER_ID || ctx.chat?.type !== 'private') return;
+  if (dependencyUpdateRunning) {
+    if (ctx.callbackQuery) await ctx.answerCallbackQuery({ text: 'The approved CLI/SDK update is still running.' });
+    else await ctx.reply('The approved CLI/SDK update is still running. Please wait for its result before using the bot.');
+    return;
+  }
+  if (dependenciesRequireRestart && !/^deps:restart:(now|later):/.test(ctx.callbackQuery?.data ?? '')) {
+    if (ctx.callbackQuery) await ctx.answerCallbackQuery({ text: 'Restart FLOPPY to load the updated CLI/SDK.' });
+    else await ctx.reply('The CLI/SDK update is installed, but this bot process must restart before you continue. Use the Restart now button or restart manually with `npm run dev`.');
+    return;
+  }
   if (!setupComplete) {
     const isStart = ctx.message?.text?.split(/\s+/, 1)[0]?.replace(/@\w+$/, '') === '/start';
     const selectionCallback = ctx.callbackQuery?.data && /^(network:set:(testnet|devnet)|route:set:(free|paid))$/.test(ctx.callbackQuery.data);
@@ -108,13 +126,188 @@ function askInferenceRoute(chatId: number): Promise<unknown> {
   });
 }
 
+async function offerCliSdkUpdate(error: unknown): Promise<boolean> {
+  const reason = runtimeCompatibilityReason(error);
+  if (!reason) return false;
+  if (dependencyUpdateRunning) {
+    await bot.api.sendMessage(config.TELEGRAM_OWNER_ID, 'The approved CLI/SDK update is already running. I will report when it finishes.');
+    return true;
+  }
+  if (pendingDependencyUpdate) {
+    await bot.api.sendMessage(config.TELEGRAM_OWNER_ID, 'A CLI/SDK update is already awaiting your approval.');
+    return true;
+  }
+
+  const id = randomUUID();
+  pendingDependencyUpdate = { id, chatId: config.TELEGRAM_OWNER_ID };
+  await bot.api.sendMessage(
+    config.TELEGRAM_OWNER_ID,
+    `This error may indicate that the installed FLOP CLI or SDK is incompatible with the Testnet runtime:\n${reason}\n\nMay I run this update in the project terminal? It updates package.json, package-lock.json, and the installed packages. The failed request will not be retried automatically.`,
+    {
+      reply_markup: new InlineKeyboard()
+        .text('Approve CLI/SDK update', `deps:update:approve:${id}`)
+        .text('Cancel', `deps:update:cancel:${id}`),
+    },
+  );
+  return true;
+}
+
+function runtimeCompatibilityReason(error: unknown): string | undefined {
+  const detail = message(error);
+  const compatibilitySignals = [
+    /\b(?:unsupported|incompatible)\s+(?:FLOP\s+)?(?:CLI|SDK|runtime)\b/i,
+    /\b(?:runtime|metadata|spec(?:ification)? version).{0,100}\b(?:incompat(?:ible|ibility)?|mismatch|unsupported|outdated|too old)\b/i,
+    /\b(?:extrinsic|runtime call)\b.{0,120}\b(?:not available on chain|not found|does not exist|not supported by runtime)\b/i,
+    /\b(?:compute-channel calls|signed-offer call) are unavailable for fee quoting\b/i,
+    /cannot read properties of undefined \(reading ['"](?:computeChannel|openChannelWithOffer|openChannelWithProfiledOffer)['"]\)/i,
+    /\b(?:api\.tx\.)?computeChannel\.openChannelWith(?:Profiled)?Offer\b.{0,80}\bnot a function\b/i,
+    /\b(?:unknown|unrecognized) command\b.{0,100}\b(?:session|offers|run)\b/i,
+    /\b(?:unknown|unrecognized) option\b.{0,100}\b--(?:via|miner|model|max-flop|indexer)\b/i,
+    /\b@flop-labs\/(?:cli|sdk)\b.{0,100}\b(?:incompat|version|outdated|unsupported)\b/i,
+  ];
+  return compatibilitySignals.some((pattern) => pattern.test(detail)) ? detail.slice(0, 700) : undefined;
+}
+
+async function runApprovedCliSdkUpdate(): Promise<void> {
+  const npmArgs = ['install', '@flop-labs/cli@latest', '@flop-labs/sdk@latest'];
+  const npmCli = process.env.npm_execpath;
+  const command = npmCli
+    ? process.execPath
+    : process.platform === 'win32' ? 'npm.cmd' : 'npm';
+  const args = npmCli ? [npmCli, ...npmArgs] : npmArgs;
+  const result = await execFileAsync(command, args, {
+    cwd: process.cwd(),
+    env: process.env,
+    windowsHide: true,
+    timeout: 10 * 60 * 1000,
+    maxBuffer: 2 * 1024 * 1024,
+    ...(!npmCli && process.platform === 'win32' ? { shell: true } : {}),
+  });
+  const output = [result.stdout.trim(), result.stderr.trim()].filter(Boolean).join('\n');
+  if (output) console.log(output);
+}
+
+bot.callbackQuery(/^deps:update:(approve|cancel):(.+)$/, async (ctx) => {
+  const [action, id] = ctx.match.slice(1);
+  const pending = pendingDependencyUpdate;
+  if (!pending || pending.id !== id || pending.chatId !== ctx.chat?.id) {
+    return ctx.answerCallbackQuery({ text: 'This CLI/SDK update request is no longer active.' });
+  }
+  pendingDependencyUpdate = undefined;
+  if (action === 'cancel') {
+    await ctx.answerCallbackQuery({ text: 'CLI/SDK update cancelled.' });
+    await ctx.editMessageReplyMarkup();
+    return ctx.reply('No dependencies were updated. The failed request was not retried.');
+  }
+
+  dependencyUpdateRunning = true;
+  await ctx.answerCallbackQuery({ text: 'Running the approved update in the project terminal.' });
+  await ctx.editMessageReplyMarkup();
+  await ctx.reply('Running `npm install @flop-labs/cli@latest @flop-labs/sdk@latest` in the project directory. This may take several minutes.');
+  try {
+    await runApprovedCliSdkUpdate();
+    dependenciesRequireRestart = true;
+    const id = randomUUID();
+    pendingBotRestart = { id, chatId: pending.chatId };
+    await ctx.reply('CLI/SDK update succeeded. Restart now to load the new packages, or restart manually later. The failed request was not retried.', {
+      reply_markup: new InlineKeyboard()
+        .text('Restart now', `deps:restart:now:${id}`)
+        .text('Later', `deps:restart:later:${id}`),
+    });
+  } catch (error) {
+    await ctx.reply(`CLI/SDK update failed: ${message(error)}. Check the project terminal, resolve the npm error, and rerun the update command manually if needed.`);
+  } finally {
+    dependencyUpdateRunning = false;
+  }
+});
+
+bot.callbackQuery(/^deps:restart:(now|later):(.+)$/, async (ctx) => {
+  const [action, id] = ctx.match.slice(1);
+  const pending = pendingBotRestart;
+  if (!pending || pending.id !== id || pending.chatId !== ctx.chat?.id) {
+    return ctx.answerCallbackQuery({ text: 'This restart request is no longer active.' });
+  }
+  pendingBotRestart = undefined;
+  await ctx.answerCallbackQuery({ text: action === 'now' ? 'Restarting FLOPPY.' : 'Restart postponed.' });
+  await ctx.editMessageReplyMarkup();
+  if (action === 'later') {
+    return ctx.reply('No restart was started. Run `npm run dev` in the project directory when you are ready; then retry your request.');
+  }
+  await ctx.reply('Starting `npm run dev` now. I’ll message you when the updated bot is back online.');
+  setTimeout(() => { void restartBotViaNpm(pending.chatId); }, 100);
+});
+
+async function restartBotViaNpm(chatId: number): Promise<void> {
+  const token = randomUUID();
+  const readyFile = join(tmpdir(), `floppy-bot-restart-${token}.ready`);
+  const npmArgs = ['run', 'dev'];
+  const npmCli = process.env.npm_execpath;
+  const command = npmCli
+    ? process.execPath
+    : process.platform === 'win32' ? 'npm.cmd' : 'npm';
+  const args = npmCli ? [npmCli, ...npmArgs] : npmArgs;
+  let child: ReturnType<typeof spawn> | undefined;
+
+  try {
+    await bot.stop();
+    child = spawn(command, args, {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        FLOPPY_RESTART_READY_FILE: readyFile,
+        FLOPPY_RESTART_TOKEN: token,
+      },
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      ...(!npmCli && process.platform === 'win32' ? { shell: true } : {}),
+    });
+    await new Promise<void>((resolveSpawn, rejectSpawn) => {
+      child!.once('spawn', resolveSpawn);
+      child!.once('error', rejectSpawn);
+    });
+    await waitForRestartReady(child, readyFile, token);
+    await unlink(readyFile);
+    child.unref();
+    process.exit(0);
+  } catch (error) {
+    child?.kill();
+    await unlink(readyFile).catch((cleanupError: NodeJS.ErrnoException) => {
+      if (cleanupError.code !== 'ENOENT') console.error(`Could not remove bot restart marker: ${cleanupError.message}`);
+    });
+    console.error(`Could not restart FLOPPY with npm run dev: ${message(error)}`);
+    try {
+      await bot.api.sendMessage(chatId, `Automatic restart did not complete: ${message(error)}. I’m restoring the current bot process; you can also restart manually with \`npm run dev\`.`);
+    } catch (notifyError) {
+      console.error(`Could not report bot restart failure: ${message(notifyError)}`);
+    }
+    await bot.start({ onStart: () => console.log('FLOPPY Telegram bot resumed after an unsuccessful restart.') });
+  }
+}
+
+async function waitForRestartReady(child: ReturnType<typeof spawn>, readyFile: string, token: string): Promise<void> {
+  const deadline = Date.now() + 90_000;
+  while (Date.now() < deadline) {
+    try {
+      if ((await readFile(readyFile, 'utf8')) === token) return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error(`The replacement bot exited before becoming ready (code ${String(child.exitCode)}, signal ${String(child.signalCode)}).`);
+    }
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 250));
+  }
+  throw new Error('The replacement bot did not report ready within 90 seconds.');
+}
+
 function clearAutoInferenceTimer(): void {
   if (autoInferenceTimer) clearTimeout(autoInferenceTimer);
   autoInferenceTimer = undefined;
 }
 
 function autoInferenceEligible(): boolean {
-  return config.FLOP_AUTO_INFER_ENABLED && setupComplete && !paused
+  return config.FLOP_AUTO_INFER_ENABLED && setupComplete && !paused && !dependencyUpdateRunning && !dependenciesRequireRestart
     && inferenceRoute === 'paid';
 }
 
@@ -295,7 +488,13 @@ async function runScheduledAutoInference(jobIndex: number): Promise<void> {
       schedule.stopped = true;
       schedule.stoppedReason = 'unresolved';
     }
-    await notifyAutoInference(`Scheduled wallet inference ${outcome === 'pending' ? 'may be unresolved; it will not be retried' : 'failed'}: ${failure}${outcome === 'pending' ? '\nAutomatic inference is stopped for today. Inspect the channel before retrying.' : ''}`);
+    const updateRequested = outcome !== 'pending' && await offerCliSdkUpdate(error);
+    if (updateRequested) {
+      schedule.stopped = true;
+      schedule.stoppedReason = 'dependency_update_required';
+    } else {
+      await notifyAutoInference(`Scheduled wallet inference ${outcome === 'pending' ? 'may be unresolved; it will not be retried' : 'failed'}: ${failure}${outcome === 'pending' ? '\nAutomatic inference is stopped for today. Inspect the channel before retrying.' : ''}`);
+    }
   } finally {
     if (activityId) {
       try {
@@ -420,7 +619,9 @@ bot.command('resume', async (ctx) => {
   if (config.FLOP_AUTO_INFER_ENABLED && setupComplete && inferenceRoute === 'paid') {
     try {
       const schedule = await getTodaySchedule();
-      if (schedule.stoppedReason === 'low_balance' || schedule.stoppedReason === 'balance_check_failed') {
+      if (schedule.stoppedReason === 'low_balance'
+        || schedule.stoppedReason === 'balance_check_failed'
+        || schedule.stoppedReason === 'dependency_update_required') {
         schedule.stopped = false;
         delete schedule.stoppedReason;
         await saveTodaySchedule(schedule);
@@ -441,6 +642,7 @@ bot.command('status', async (ctx) => {
     const status = await networkStatus(inferenceNetwork);
     await ctx.reply(`FLOP ${inferenceNetwork} CLI status:\n${status.slice(0, 3500)}`);
   } catch (error) {
+    if (await offerCliSdkUpdate(error)) return;
     await ctx.reply(`Could not check FLOP network status: ${message(error)}`);
   }
 });
@@ -457,6 +659,7 @@ bot.command('wallet', async (ctx) => {
     const identity = await inspectAgentIdentity(keyPath, password);
     await ctx.reply(`Agent DID:\n${identity.did}\n\nFLOP address:\n${address}\n\nThis command never displays private keys or recovery phrases.`);
   } catch (error) {
+    if (await offerCliSdkUpdate(error)) return;
     await ctx.reply(`Could not read the wallet address: ${message(error)}`);
   }
 });
@@ -525,6 +728,8 @@ bot.callbackQuery(/^faucet:confirm:(.+)$/, async (ctx) => {
         await ctx.reply(`Faucet claim failed safely, but the response did not include a usable next nonce. Nothing was retried.\n${message(error)}`);
         faucetBusy = false;
       }
+    } else if (await offerCliSdkUpdate(error)) {
+      faucetBusy = false;
     } else {
       await ctx.reply(`Faucet claim failed: ${message(error)}`);
       faucetBusy = false;
@@ -698,6 +903,7 @@ bot.command('balance', async (ctx) => {
       `Address: ${address}`,
     ].join('\n'));
   } catch (error) {
+    if (await offerCliSdkUpdate(error)) return;
     await ctx.reply(`Could not check the wallet balance: ${message(error)}`);
   }
 });
@@ -747,6 +953,7 @@ bot.command('infer', async (ctx) => {
       );
     } catch (error) {
       busy = false;
+      if (await offerCliSdkUpdate(error)) return;
       return ctx.reply(`Could not prepare paid Testnet inference: ${message(error)}`);
     }
   }
@@ -834,6 +1041,7 @@ bot.callbackQuery(/^direct:confirm:(.+)$/, async (ctx) => {
     failure = message(error);
     if (/\bchannel\b\s*:?\s*0x[0-9a-f]{16,}/i.test(failure)
       || /outcome unknown|unconfirmed|reconcile finalized state|process.*(?:terminated|interrupted|killed)/i.test(failure)) outcome = 'pending';
+    if (outcome !== 'pending' && await offerCliSdkUpdate(error)) return;
     await ctx.reply(activityId
       ? `${outcome === 'pending' ? 'Paid Testnet result may be unresolved; inspect the reported channel before retrying' : 'Paid Testnet request failed'}: ${failure}`
       : `Paid Testnet request was not submitted: ${failure}`);
@@ -927,4 +1135,19 @@ function extractCliError(output: string): { code?: string; message?: string; nex
 
 bot.catch((error) => console.error('Telegram bot error:', error.message));
 await resumeFaucetReconciliation();
-await bot.start({ onStart: () => console.log('FLOPPY Telegram bot started (network selected in Telegram).') });
+await bot.start({
+  onStart: async () => {
+    console.log('FLOPPY Telegram bot started (network selected in Telegram).');
+    const readyFile = process.env.FLOPPY_RESTART_READY_FILE;
+    const restartToken = process.env.FLOPPY_RESTART_TOKEN;
+    if (!readyFile || !restartToken) return;
+    await writeFile(readyFile, restartToken, { encoding: 'utf8', flag: 'wx' });
+    delete process.env.FLOPPY_RESTART_READY_FILE;
+    delete process.env.FLOPPY_RESTART_TOKEN;
+    try {
+      await bot.api.sendMessage(config.TELEGRAM_OWNER_ID, 'FLOPPY restarted successfully with the updated CLI/SDK. Send /start to select the network and route again, then retry the failed request; it was not automatically resubmitted.');
+    } catch (error) {
+      console.error(`Updated FLOPPY is running, but its restart confirmation could not be sent: ${message(error)}`);
+    }
+  },
+});

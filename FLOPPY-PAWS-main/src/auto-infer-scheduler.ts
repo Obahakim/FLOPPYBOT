@@ -17,7 +17,7 @@ export type AutoInferenceDay = {
   jobs: AutoInferenceJob[];
   spentRaw: string;
   stopped: boolean;
-  stoppedReason?: 'low_balance' | 'balance_check_failed' | 'daily_cap' | 'configuration' | 'unresolved';
+  stoppedReason?: 'low_balance' | 'balance_check_failed' | 'daily_cap' | 'configuration' | 'unresolved' | 'dependency_update_required';
 };
 
 export async function getTodaySchedule(now = new Date()): Promise<AutoInferenceDay> {
@@ -30,7 +30,7 @@ export async function getTodaySchedule(now = new Date()): Promise<AutoInferenceD
         && ['pending', 'running', 'finished', 'skipped'].includes(String(job.status)))
       && typeof parsed.spentRaw === 'string' && /^\d+$/.test(parsed.spentRaw)
       && typeof parsed.stopped === 'boolean'
-      && (parsed.stoppedReason === undefined || ['low_balance', 'balance_check_failed', 'daily_cap', 'configuration', 'unresolved'].includes(parsed.stoppedReason))) {
+      && (parsed.stoppedReason === undefined || ['low_balance', 'balance_check_failed', 'daily_cap', 'configuration', 'unresolved', 'dependency_update_required'].includes(parsed.stoppedReason))) {
       return parsed as AutoInferenceDay;
     }
     if (parsed.date === date) throw new Error('Automatic inference schedule state is invalid; refusing to create a replacement schedule.');

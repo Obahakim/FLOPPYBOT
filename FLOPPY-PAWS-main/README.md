@@ -6,7 +6,7 @@ A local Telegram bot for two **Testnet** inference routes. Wallet, faucet, balan
 
 ### Free Testnet trial
 
-The free route sends OpenAI-compatible requests to `https://broker.testnet.flop.network/v1` using your broker key as a bearer token. Setup discovers available models from the broker catalog and lets you choose one; `/models` refreshes and displays the current catalog. These trial calls are marked **free and unscored** in the Telegram response and `/stats`. No FLOP wallet or wallet password is needed for this route.
+The free route sends OpenAI-compatible requests to `https://broker.testnet.flop.network/v1` using your broker key as a bearer token. Setup discovers available models from the broker catalog and automatically selects the first available model, unless a model already saved in `.env` is still available. `/models` refreshes and displays the current catalog. These trial calls are marked **free and unscored** in the Telegram response and `/stats`. No FLOP wallet or wallet password is needed for this route.
 
 ### Paid Testnet inference
 
@@ -25,6 +25,13 @@ The miner is selected per request and is not pinned in setup. Manual `/infer` us
 
 The FLOP CLI and client are installed from the versions pinned in `package-lock.json`. The CLI is pinned to 0.11.0 for the signed-offer session route.
 The bot gives FLOP RPC connections a 30-second bound by default (`FLOP_RPC_TIMEOUT_MS=30000`); increase this in `.env` if your connection is slow, up to `120000` milliseconds.
+If FLOPPY detects an error that looks like a CLI/SDK runtime incompatibility, it asks before updating. Approval runs this command from the project root:
+
+```powershell
+npm install @flop-labs/cli@latest @flop-labs/sdk@latest
+```
+
+The update changes `package.json`, `package-lock.json`, and installed packages. After it succeeds, choose **Restart now** in Telegram to start `npm run dev` with the updated packages; the bot confirms when it is back online. You can choose **Later** and restart from the terminal instead. The failed inference is never automatically retried; send `/start` after restart and retry it yourself.
 
 ## Install and set up
 
@@ -38,7 +45,15 @@ npm run setup
 
 On macOS or Linux, use `cp .env.example .env` instead of `Copy-Item`.
 
-Setup asks which route you plan to use. For the free route, provide your Testnet broker key; setup queries the broker's `/v1/models` catalog and saves your chosen model. For the paid route, setup creates or verifies an encrypted local wallet and asks for an escrow target. It does **not** ask you to choose or save a miner. Wallet setup is optional when using only free inference.
+Setup asks which route you plan to use. For the free route, first get a Testnet broker key as described below, then provide it to setup; setup queries the broker's `/v1/models` catalog and saves the first available model automatically. If a previously configured model is still in the live catalog, setup keeps it. To change the model, set `FLOP_TESTNET_MODEL` in `.env` to an available model ID; `/models` shows the current catalog. Setup does not create broker keys or automatically enroll with the broker. If `FLOP_TESTNET_BROKER_KEY` is already set in `.env`, setup reuses it and does not prompt for the key again.
+
+To get a free Testnet broker key:
+
+1. Open the [FLOP Testnet broker quickstart](https://broker.testnet.flop.network/) in a browser and complete the browser check.
+2. Generate a key and copy it before leaving or refreshing the page; the key is shown only once and cannot be retrieved later.
+3. Run `npm run setup`, select the free route, and paste the key at the hidden prompt. Setup saves it to `.env` and discovers the available models.
+
+The broker currently allows one key per network per 24 hours. Keep using the same key: its free allowance renews automatically. The documented allowance is up to 10 FLOP per rolling 24 hours, subject to the broker's shared daily pool and request limits. See the broker page for current limits and availability.
 
 The `.env` file and `.data` directory contain private, machine-specific configuration and wallet files. They are Git-ignored. Do not commit or share them.
 
