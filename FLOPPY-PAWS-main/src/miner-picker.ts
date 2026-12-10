@@ -1,6 +1,7 @@
 const pickerUrl = 'https://live.138-201-203-184.sslip.io/pick';
 const flopMeshLiveUrl = 'https://flopmesh.com/live';
-const flopMeshIndexerUrl = 'https://flopmesh.com';
+const flopMeshIndexerUrl = 'https://mailbox.testnet.flop.network';
+export const directOfferEscrowBufferRaw = 50_000_000_000_000_000n;
 export const TESTNET_DIRECT_MODEL = 'qwen/qwen3-8b';
 
 export type PickedTestnetMiner = {
@@ -14,6 +15,10 @@ export type PickedTestnetMiner = {
 };
 
 export async function pickTestnetMiner(targetFlop = '100'): Promise<PickedTestnetMiner> {
+  const targetRaw = parseFlopAmountRaw(targetFlop);
+  if (targetRaw === undefined || targetRaw <= 0n || targetRaw > 100n * 10n ** 18n) {
+    throw new Error('Requested miner escrow target must be greater than 0 and no more than 100 FLOP.');
+  }
   const url = new URL(pickerUrl);
   url.searchParams.set('model', TESTNET_DIRECT_MODEL);
   url.searchParams.set('flop', targetFlop);
@@ -42,14 +47,15 @@ export async function pickTestnetMiner(targetFlop = '100'): Promise<PickedTestne
   const maxFlop = typeof result.max_flop === 'number' || typeof result.max_flop === 'string'
     ? String(result.max_flop)
     : '';
+  const maxFlopRaw = parseFlopAmountRaw(maxFlop);
   if (!/^[1-9A-HJ-NP-Za-km-z]{32,50}$/.test(miner)) {
     throw new Error('Testnet miner picker did not return a valid miner SS58 address.');
   }
   if (model !== TESTNET_DIRECT_MODEL) throw new Error('Testnet miner picker returned an unexpected model.');
   const endpointIssue = validateEndpoint(endpoint);
   if (endpointIssue) throw new Error(`Testnet miner picker returned an invalid endpoint: ${endpointIssue}`);
-  if (!/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(maxFlop) || Number(maxFlop) <= 0 || Number(maxFlop) > 100) {
-    throw new Error('Testnet miner picker returned an invalid escrow amount.');
+  if (maxFlopRaw === undefined || maxFlopRaw <= 0n || maxFlopRaw > targetRaw) {
+    throw new Error(`Testnet miner picker returned an invalid escrow amount or exceeded the ${targetFlop} FLOP target.`);
   }
   return {
     miner,
@@ -62,6 +68,10 @@ export async function pickTestnetMiner(targetFlop = '100'): Promise<PickedTestne
 }
 
 export async function getFlopMeshTestnetMiners(targetFlop = '100'): Promise<PickedTestnetMiner[]> {
+  const targetRaw = parseFlopAmountRaw(targetFlop);
+  if (targetRaw === undefined || targetRaw <= 0n || targetRaw > 100n * 10n ** 18n) {
+    throw new Error('Requested miner escrow target must be greater than 0 and no more than 100 FLOP.');
+  }
   let response: Response;
   try {
     response = await fetch(flopMeshLiveUrl, {
@@ -106,13 +116,15 @@ export async function getFlopMeshTestnetMiners(targetFlop = '100'): Promise<Pick
     const minEscrowFlop = typeof minerInfo.minEscrowFlop === 'string' || typeof minerInfo.minEscrowFlop === 'number'
       ? String(minerInfo.minEscrowFlop)
       : '';
+    const minEscrowRaw = parseFlopAmountRaw(minEscrowFlop);
     const endpointIssue = validateEndpoint(endpoint);
     if (
       !/^[1-9A-HJ-NP-Za-km-z]{32,50}$/.test(miner)
       || !/^0x[0-9a-f]{64}$/i.test(modelHash)
       || endpointIssue
-      || !/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(minEscrowFlop)
-      || Number(minEscrowFlop) <= 0
+      || minEscrowRaw === undefined
+      || minEscrowRaw <= 0n
+      || minEscrowRaw + directOfferEscrowBufferRaw > targetRaw
     ) {
       continue;
     }
@@ -143,4 +155,12 @@ function validateEndpoint(value: string): string | undefined {
   } catch {
     return 'Miner endpoint is not a valid URL.';
   }
+}
+
+function parseFlopAmountRaw(value: string): bigint | undefined {
+  const [whole, fraction = ''] = value.split('.');
+  if (!/^(?:0|[1-9]\d*)$/.test(whole ?? '') || !/^\d*$/.test(fraction) || fraction.length > 18) {
+    return undefined;
+  }
+  return BigInt(whole!) * 10n ** 18n + BigInt((fraction + '0'.repeat(18)).slice(0, 18) || '0');
 }

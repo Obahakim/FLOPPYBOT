@@ -3,7 +3,6 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 
 const statePath = resolve('.data/auto-infer-schedule.json');
-const timezone = 'Africa/Lagos';
 const startMinute = 8 * 60;
 const endMinute = 22 * 60;
 
@@ -13,25 +12,35 @@ export type AutoInferenceJob = {
 };
 
 export type AutoInferenceDay = {
+  budgetVersion: 3;
   date: string;
   jobs: AutoInferenceJob[];
   spentRaw: string;
   stopped: boolean;
-  stoppedReason?: 'low_balance' | 'balance_check_failed' | 'daily_cap' | 'configuration' | 'unresolved' | 'dependency_update_required';
+  stoppedReason?: 'low_balance' | 'balance_check_failed' | 'daily_cap' | 'session_cap' | 'schedule_migration' | 'spend_limit_migration' | 'configuration' | 'unresolved' | 'dependency_update_required';
 };
 
 export async function getTodaySchedule(now = new Date()): Promise<AutoInferenceDay> {
-  const date = lagosDateKey(now);
+  const date = utcDateKey(now);
   try {
-    const parsed = JSON.parse(await readFile(statePath, 'utf8')) as Partial<AutoInferenceDay>;
+    const parsed = JSON.parse(await readFile(statePath, 'utf8')) as Omit<Partial<AutoInferenceDay>, 'budgetVersion' | 'stoppedReason'> & {
+      budgetVersion?: number;
+      stoppedReason?: AutoInferenceDay['stoppedReason'];
+    };
     if (parsed.date === date && Array.isArray(parsed.jobs)
       && parsed.jobs.every((job) => job && typeof job.at === 'string'
         && Number.isFinite(Date.parse(job.at))
         && ['pending', 'running', 'finished', 'skipped'].includes(String(job.status)))
       && typeof parsed.spentRaw === 'string' && /^\d+$/.test(parsed.spentRaw)
       && typeof parsed.stopped === 'boolean'
-      && (parsed.stoppedReason === undefined || ['low_balance', 'balance_check_failed', 'daily_cap', 'configuration', 'unresolved', 'dependency_update_required'].includes(parsed.stoppedReason))) {
-      return parsed as AutoInferenceDay;
+      && (parsed.stoppedReason === undefined || ['low_balance', 'balance_check_failed', 'daily_cap', 'session_cap', 'schedule_migration', 'spend_limit_migration', 'configuration', 'unresolved', 'dependency_update_required'].includes(parsed.stoppedReason))
+      && (parsed.budgetVersion === undefined || parsed.budgetVersion === 2 || parsed.budgetVersion === 3)) {
+      if (parsed.budgetVersion === 3) return parsed as AutoInferenceDay;
+
+      const migrated = { ...parsed, budgetVersion: 3, stopped: true, stoppedReason: 'schedule_migration' } as AutoInferenceDay;
+      for (const job of migrated.jobs) if (job.status === 'pending') job.status = 'skipped';
+      await saveTodaySchedule(migrated);
+      return migrated;
     }
     if (parsed.date === date) throw new Error('Automatic inference schedule state is invalid; refusing to create a replacement schedule.');
   } catch (error) {
@@ -41,7 +50,7 @@ export async function getTodaySchedule(now = new Date()): Promise<AutoInferenceD
   }
 
   const jobs = createJobs(date);
-  const schedule: AutoInferenceDay = { date, jobs, spentRaw: '0', stopped: false };
+  const schedule: AutoInferenceDay = { budgetVersion: 3, date, jobs, spentRaw: '0', stopped: false };
   await saveTodaySchedule(schedule);
   return schedule;
 }
@@ -51,16 +60,18 @@ export async function saveTodaySchedule(schedule: AutoInferenceDay): Promise<voi
   await writeFile(statePath, `${JSON.stringify(schedule, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
 }
 
-export function nextLagosMorning(now = new Date()): Date {
-  const { year, month, day } = dateParts(now);
-  const nextDate = new Date(Date.UTC(year, month - 1, day + 1));
-  const date = `${nextDate.getUTCFullYear()}-${twoDigits(nextDate.getUTCMonth() + 1)}-${twoDigits(nextDate.getUTCDate())}`;
-  return localTimeToUtc(date, startMinute);
+export function nextUtcMorning(now = new Date()): Date {
+  return new Date(Date.UTC(
+    now.getUTCFullYear(),
+    now.getUTCMonth(),
+    now.getUTCDate() + 1,
+    Math.floor(startMinute / 60),
+    startMinute % 60,
+  ));
 }
 
-export function lagosDateKey(now = new Date()): string {
-  const { year, month, day } = dateParts(now);
-  return `${year}-${twoDigits(month)}-${twoDigits(day)}`;
+export function utcDateKey(now = new Date()): string {
+  return now.toISOString().slice(0, 10);
 }
 
 export function randomPrompt(): string {
@@ -83,37 +94,11 @@ function createJobs(date: string): AutoInferenceJob[] {
   const count = randomInt(3, 6);
   const minutes = new Set<number>();
   while (minutes.size < count) minutes.add(randomInt(startMinute, endMinute));
+  const [year, month, day] = date.split('-').map(Number);
   return [...minutes]
     .sort((left, right) => left - right)
-    .map((minute) => ({ at: localTimeToUtc(date, minute).toISOString(), status: 'pending' }));
-}
-
-function localTimeToUtc(date: string, minute: number): Date {
-  const [year, month, day] = date.split('-').map(Number);
-  const target = Date.UTC(year!, month! - 1, day!, Math.floor(minute / 60), minute % 60);
-  let guess = target;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const local = dateParts(new Date(guess));
-    const actualAsUtc = Date.UTC(local.year, local.month - 1, local.day, local.hour, local.minute);
-    guess += target - actualAsUtc;
-  }
-  return new Date(guess);
-}
-
-function dateParts(date: Date): { year: number; month: number; day: number; hour: number; minute: number } {
-  const values = new Intl.DateTimeFormat('en-GB', {
-    timeZone: timezone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hourCycle: 'h23',
-  }).formatToParts(date);
-  const part = (type: string): number => Number(values.find((value) => value.type === type)?.value);
-  return { year: part('year'), month: part('month'), day: part('day'), hour: part('hour'), minute: part('minute') };
-}
-
-function twoDigits(value: number): string {
-  return String(value).padStart(2, '0');
+    .map((minute) => ({
+      at: new Date(Date.UTC(year!, month! - 1, day!, Math.floor(minute / 60), minute % 60)).toISOString(),
+      status: 'pending',
+    }));
 }

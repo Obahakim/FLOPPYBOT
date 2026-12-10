@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 import { computeChannel, connectFlopApi, getFlopNetworkProfile, OnChainModelRegistry, readMeasuredRoot } from '@flop-labs/sdk';
 import { decodeAddress } from '@polkadot/util-crypto';
 import { config } from './config.js';
-import { getFlopMeshTestnetMiners, pickTestnetMiner, TESTNET_DIRECT_MODEL, type PickedTestnetMiner } from './miner-picker.js';
+import { directOfferEscrowBufferRaw, getFlopMeshTestnetMiners, pickTestnetMiner, TESTNET_DIRECT_MODEL, type PickedTestnetMiner } from './miner-picker.js';
 
 const execFileAsync = promisify(execFile);
 export type GatewayNetwork = 'testnet' | 'devnet';
@@ -138,11 +138,10 @@ export type FeeQuotedTestnetMiner = EscrowSelectedTestnetMiner & {
   estimatedOpenFeeRaw: string;
 };
 
-const directOfferEscrowBufferRaw = 50_000_000_000_000_000n;
-
 async function validateTestnetMiner(
   miner: PickedTestnetMiner,
   modelDetails: TestnetModelDetails,
+  maximumTotalSpendRaw?: bigint,
 ): Promise<FeeQuotedTestnetMiner> {
   if (miner.model !== TESTNET_DIRECT_MODEL) throw new Error(`Unexpected model ${miner.model}.`);
   if (miner.modelHash && miner.modelHash.toLowerCase() !== modelDetails.hash.toLowerCase()) {
@@ -154,14 +153,6 @@ async function validateTestnetMiner(
   if (typeof offer.enclaveKey !== 'string' || !/^0x[0-9a-f]{64}$/i.test(offer.enclaveKey)) {
     throw new Error('The verified offer did not include a valid miner session key.');
   }
-
-  await computeChannel.fetchProvenSessionInfo(miner.endpoint, {
-    genesisHash: modelDetails.genesisHash,
-    account: decodeAddress(miner.miner),
-    minerAddress: miner.miner,
-    enclaveKey: hexToBytes(offer.enclaveKey),
-    modelIdentity: modelDetails.modelIdentity,
-  }, fetch, AbortSignal.timeout(25_000), 2);
   const offerMinimumRaw = parseOfferBigInt(offer.minEscrow, 'minimum escrow');
   const targetEscrowRaw = flopAmountToRaw(miner.maxFlop);
   const escrowRaw = offerMinimumRaw + directOfferEscrowBufferRaw;
@@ -171,12 +162,27 @@ async function validateTestnetMiner(
   if (escrowRaw > targetEscrowRaw) {
     throw new Error(`The offer minimum plus the 0.05 FLOP buffer exceeds the ${miner.maxFlop} FLOP escrow target.`);
   }
+  await assertMinerHasAvailableCapacity(miner.miner);
+
+  await computeChannel.fetchProvenSessionInfo(miner.endpoint, {
+    genesisHash: modelDetails.genesisHash,
+    account: decodeAddress(miner.miner),
+    minerAddress: miner.miner,
+    enclaveKey: hexToBytes(offer.enclaveKey),
+    modelIdentity: modelDetails.modelIdentity,
+  }, fetch, AbortSignal.timeout(25_000), 2);
   const selectedMiner: EscrowSelectedTestnetMiner = {
     ...miner,
     maxFlop: rawToFlopAmount(escrowRaw),
     offerMinimumFlop: rawToFlopAmount(offerMinimumRaw),
   };
   const estimatedOpenFeeRaw = await estimateOfferOpenFee(selectedMiner, modelDetails, offer, signedOffer.minerSignature);
+  if (maximumTotalSpendRaw !== undefined && escrowRaw + estimatedOpenFeeRaw > maximumTotalSpendRaw) {
+    throw new Error(
+      `The selected escrow and estimated opening fee total ${rawToFlopAmount(escrowRaw + estimatedOpenFeeRaw)} FLOP, `
+      + `above the ${rawToFlopAmount(maximumTotalSpendRaw)} FLOP automatic-inference session limit.`,
+    );
+  }
   return { ...selectedMiner, estimatedOpenFeeRaw: estimatedOpenFeeRaw.toString() };
 }
 
@@ -208,11 +214,30 @@ async function getCurrentSignedTestnetOffer(
 
 export async function quoteDirectMinerOpenFee(miner: FeeQuotedTestnetMiner): Promise<bigint> {
   const modelDetails = await getTestnetModelDetails();
+  await assertMinerHasAvailableCapacity(miner.miner);
   const signedOffer = await getCurrentSignedTestnetOffer(miner, modelDetails);
   if (parseOfferBigInt(signedOffer.offer.minEscrow, 'minimum escrow') !== flopAmountToRaw(miner.offerMinimumFlop)) {
     throw new Error('The signed offer minimum changed after confirmation. No transaction was submitted; send /infer again to review the current offer.');
   }
   return estimateOfferOpenFee(miner, modelDetails, signedOffer.offer, signedOffer.minerSignature);
+}
+
+async function assertMinerHasAvailableCapacity(miner: string): Promise<void> {
+  const profile = getFlopNetworkProfile('testnet');
+  if (!profile.expectedGenesisHash) throw new Error('The Testnet profile has no pinned genesis hash.');
+  const api = await connectFlopApi(profile.rpc, undefined, { expectedGenesisHash: profile.expectedGenesisHash });
+  try {
+    const capacity = await computeChannel.readMinerCapacity(api, miner);
+    if (capacity && !capacity.fits) {
+      throw new Error(
+        `Miner capacity is fully reserved at finalized block ${capacity.block}: `
+        + `${capacity.free} G_n/s free, but a new channel requires ${capacity.rate} G_n/s. `
+        + 'No session was submitted; choose another miner.',
+      );
+    }
+  } finally {
+    await api.disconnect();
+  }
 }
 
 async function estimateOfferOpenFee(
@@ -318,15 +343,22 @@ function rawToFlopAmount(raw: bigint): string {
 
 export async function selectTestnetMiner(
   targetFlop = '100',
+  maximumTotalSpendFlop?: string,
 ): Promise<FeeQuotedTestnetMiner> {
   const modelDetails = await getTestnetModelDetails();
   await computeChannel.ready();
   const failures: string[] = [];
+  const maximumTotalSpendRaw = maximumTotalSpendFlop === undefined
+    ? undefined
+    : flopAmountToRaw(maximumTotalSpendFlop);
+  if (maximumTotalSpendRaw !== undefined && maximumTotalSpendRaw <= 0n) {
+    throw new Error('Automatic-inference total-spend limit must be greater than 0 FLOP.');
+  }
 
   try {
     const candidate = await pickTestnetMiner(targetFlop);
     try {
-      return await validateTestnetMiner(candidate, modelDetails);
+      return await validateTestnetMiner(candidate, modelDetails, maximumTotalSpendRaw);
     } catch (error) {
       failures.push(`${candidate.source} candidate ${candidate.miner}: ${errorMessage(error)}`);
     }
@@ -338,7 +370,7 @@ export async function selectTestnetMiner(
     const candidates = await getFlopMeshTestnetMiners(targetFlop);
     for (const candidate of candidates) {
       try {
-        return await validateTestnetMiner(candidate, modelDetails);
+        return await validateTestnetMiner(candidate, modelDetails, maximumTotalSpendRaw);
       } catch (error) {
         failures.push(`${candidate.source} candidate ${candidate.miner}: ${errorMessage(error)}`);
       }
@@ -415,6 +447,7 @@ export type DirectMinerResult = {
 };
 
 export async function runDirectMinerInference(prompt: string, miner: PickedTestnetMiner): Promise<DirectMinerResult> {
+  await assertMinerHasAvailableCapacity(miner.miner);
   const configuredKeystore = requireWalletConfiguration();
   const keystore = config.FLOP_DID_KEYSTORE_PATH ?? configuredKeystore;
   const args = [
