@@ -12,7 +12,7 @@ export type AutoInferenceJob = {
 };
 
 export type AutoInferenceDay = {
-  budgetVersion: 3;
+  budgetVersion: 4;
   date: string;
   jobs: AutoInferenceJob[];
   spentRaw: string;
@@ -21,26 +21,28 @@ export type AutoInferenceDay = {
 };
 
 export async function getTodaySchedule(now = new Date()): Promise<AutoInferenceDay> {
-  const date = utcDateKey(now);
+  const date = localDateKey(now);
   try {
     const parsed = JSON.parse(await readFile(statePath, 'utf8')) as Omit<Partial<AutoInferenceDay>, 'budgetVersion' | 'stoppedReason'> & {
       budgetVersion?: number;
       stoppedReason?: AutoInferenceDay['stoppedReason'];
     };
-    if (parsed.date === date && Array.isArray(parsed.jobs)
+    if (typeof parsed.date === 'string' && Array.isArray(parsed.jobs)
       && parsed.jobs.every((job) => job && typeof job.at === 'string'
         && Number.isFinite(Date.parse(job.at))
         && ['pending', 'running', 'finished', 'skipped'].includes(String(job.status)))
       && typeof parsed.spentRaw === 'string' && /^\d+$/.test(parsed.spentRaw)
       && typeof parsed.stopped === 'boolean'
       && (parsed.stoppedReason === undefined || ['low_balance', 'balance_check_failed', 'daily_cap', 'session_cap', 'schedule_migration', 'spend_limit_migration', 'configuration', 'unresolved', 'dependency_update_required'].includes(parsed.stoppedReason))
-      && (parsed.budgetVersion === undefined || parsed.budgetVersion === 2 || parsed.budgetVersion === 3)) {
-      if (parsed.budgetVersion === 3) return parsed as AutoInferenceDay;
+      && (parsed.budgetVersion === undefined || parsed.budgetVersion === 2 || parsed.budgetVersion === 3 || parsed.budgetVersion === 4)) {
+      if (parsed.budgetVersion === 4 && parsed.date === date) return parsed as AutoInferenceDay;
 
-      const migrated = { ...parsed, budgetVersion: 3, stopped: true, stoppedReason: 'schedule_migration' } as AutoInferenceDay;
-      for (const job of migrated.jobs) if (job.status === 'pending') job.status = 'skipped';
-      await saveTodaySchedule(migrated);
-      return migrated;
+      if (parsed.budgetVersion !== 4) {
+        const migrated = { ...parsed, budgetVersion: 4, date, stopped: true, stoppedReason: 'schedule_migration' } as AutoInferenceDay;
+        for (const job of migrated.jobs) if (job.status === 'pending') job.status = 'skipped';
+        await saveTodaySchedule(migrated);
+        return migrated;
+      }
     }
     if (parsed.date === date) throw new Error('Automatic inference schedule state is invalid; refusing to create a replacement schedule.');
   } catch (error) {
@@ -50,7 +52,7 @@ export async function getTodaySchedule(now = new Date()): Promise<AutoInferenceD
   }
 
   const jobs = createJobs(date);
-  const schedule: AutoInferenceDay = { budgetVersion: 3, date, jobs, spentRaw: '0', stopped: false };
+  const schedule: AutoInferenceDay = { budgetVersion: 4, date, jobs, spentRaw: '0', stopped: false };
   await saveTodaySchedule(schedule);
   return schedule;
 }
@@ -60,18 +62,18 @@ export async function saveTodaySchedule(schedule: AutoInferenceDay): Promise<voi
   await writeFile(statePath, `${JSON.stringify(schedule, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
 }
 
-export function nextUtcMorning(now = new Date()): Date {
-  return new Date(Date.UTC(
-    now.getUTCFullYear(),
-    now.getUTCMonth(),
-    now.getUTCDate() + 1,
+export function nextLocalMorning(now = new Date()): Date {
+  return new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate() + 1,
     Math.floor(startMinute / 60),
     startMinute % 60,
-  ));
+  );
 }
 
-export function utcDateKey(now = new Date()): string {
-  return now.toISOString().slice(0, 10);
+export function localDateKey(now = new Date()): string {
+  return `${now.getFullYear()}-${twoDigits(now.getMonth() + 1)}-${twoDigits(now.getDate())}`;
 }
 
 export function randomPrompt(): string {
@@ -98,7 +100,11 @@ function createJobs(date: string): AutoInferenceJob[] {
   return [...minutes]
     .sort((left, right) => left - right)
     .map((minute) => ({
-      at: new Date(Date.UTC(year!, month! - 1, day!, Math.floor(minute / 60), minute % 60)).toISOString(),
+      at: new Date(year!, month! - 1, day!, Math.floor(minute / 60), minute % 60).toISOString(),
       status: 'pending',
     }));
+}
+
+function twoDigits(value: number): string {
+  return String(value).padStart(2, '0');
 }

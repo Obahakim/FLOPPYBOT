@@ -108,7 +108,7 @@ async function main(): Promise<void> {
       ['yes', 'no'] as const,
       current('FLOP_AUTO_INFER_ENABLED') === 'true' ? 'yes' : 'no',
       {
-        yes: '3–5 random prompts daily, 08:00–22:00 UTC, up to 2 FLOP per run and 10 FLOP per day including estimated fees',
+        yes: '3–5 random prompts daily, 08:00–22:00 machine-local time, up to 2 FLOP per run and 10 FLOP per day including estimated fees',
         no: 'only run inference when requested in Telegram',
       },
     ) === 'yes'

@@ -10,7 +10,7 @@ import { discoverTestnetBrokerModels, runTestnetBrokerInference } from './broker
 import { inspectAgentIdentity } from './did.js';
 import { accountBalance, hasKeystore, networkStatus, quoteDirectMinerOpenFee, requestFaucet, runDirectMinerInference, selectTestnetMiner, walletAddress, type FeeQuotedTestnetMiner, type GatewayNetwork } from './flop.js';
 import { inferenceStats, recordInferenceFinished, recordInferenceStarted } from './usage.js';
-import { getTodaySchedule, nextUtcMorning, randomPrompt, saveTodaySchedule, utcDateKey, type AutoInferenceDay } from './auto-infer-scheduler.js';
+import { getTodaySchedule, localDateKey, nextLocalMorning, randomPrompt, saveTodaySchedule, type AutoInferenceDay } from './auto-infer-scheduler.js';
 
 const bot = new Bot(config.TELEGRAM_BOT_TOKEN);
 const execFileAsync = promisify(execFile);
@@ -353,9 +353,9 @@ async function armAutoInference(announce = false): Promise<void> {
   if (schedule.stopped) {
     if (schedule.stoppedReason === 'schedule_migration') {
       if (announce) {
-        await notifyAutoInference('Automatic inference is paused for today while the saved schedule is updated. The new global UTC schedule will start tomorrow.');
+        await notifyAutoInference('Automatic inference is paused for today while the saved schedule is updated. The new schedule will use this machine’s local time starting tomorrow.');
       }
-      const nextRun = nextUtcMorning();
+      const nextRun = nextLocalMorning();
       autoInferenceTimer = setTimeout(() => { void armAutoInference(); }, Math.max(1000, nextRun.getTime() - Date.now()));
       autoInferenceTimer.unref();
     }
@@ -374,8 +374,8 @@ async function armAutoInference(announce = false): Promise<void> {
 
   const nextJobIndex = schedule.jobs.findIndex((job) => job.status === 'pending');
   if (nextJobIndex < 0) {
-    if (announce) await notifyAutoInference('No automatic inference slots remain today. A new 3–5 run schedule will start tomorrow between 08:00 and 22:00 UTC.');
-    const nextRun = nextUtcMorning();
+    if (announce) await notifyAutoInference('No automatic inference slots remain today. A new 3–5 run schedule will start tomorrow between 08:00 and 22:00 local time.');
+    const nextRun = nextLocalMorning();
     autoInferenceTimer = setTimeout(() => { void armAutoInference(); }, Math.max(1000, nextRun.getTime() - Date.now()));
     autoInferenceTimer.unref();
     return;
@@ -383,8 +383,8 @@ async function armAutoInference(announce = false): Promise<void> {
 
   if (announce) {
     const times = schedule.jobs.filter((job) => job.status === 'pending')
-      .map((job) => new Date(job.at).toLocaleTimeString('en-GB', { timeZone: 'UTC', hour: '2-digit', minute: '2-digit' }));
-    await notifyAutoInference(`Daily automatic Testnet wallet inference is enabled. ${times.length} random run(s) remain today at ${times.join(', ')} UTC. Each run is capped at ${perAutoInferenceSpendCapFlop} FLOP including estimated fees; daily cap is 10 FLOP including estimated fees.`);
+      .map((job) => new Date(job.at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }));
+    await notifyAutoInference(`Daily automatic Testnet wallet inference is enabled. ${times.length} random run(s) remain today at ${times.join(', ')} local time. Each run is capped at ${perAutoInferenceSpendCapFlop} FLOP including estimated fees; daily cap is 10 FLOP including estimated fees.`);
   }
 
   const delay = Date.parse(schedule.jobs[nextJobIndex]!.at) - Date.now();
@@ -420,7 +420,7 @@ async function runScheduledAutoInference(jobIndex: number): Promise<void> {
     return;
   }
   const job = schedule.jobs[jobIndex];
-  if (schedule.stopped || schedule.date !== utcDateKey() || job?.status !== 'pending') {
+  if (schedule.stopped || schedule.date !== localDateKey() || job?.status !== 'pending') {
     await armAutoInference();
     return;
   }

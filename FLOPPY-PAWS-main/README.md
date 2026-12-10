@@ -85,7 +85,7 @@ FLOP_KEY_PASSWORD=your-local-keystore-password
 FLOP_DIRECT_MAX_FLOP=100
 ```
 
-The setup program creates these wallet values when you choose the paid route. `FLOP_DIRECT_MAX_FLOP` is the default maximum escrow allowed for a manual request (up to 100 FLOP); `/infer --max-flop <amount> <prompt>` overrides it for one request. The bot selects the current verified offer's minimum plus 0.05 FLOP, so the escrow can vary as offers and requests change. Scheduled inference searches for offers whose minimum plus buffer fits within a 2 FLOP escrow ceiling, then caps escrow plus the estimated opening fee at 2 FLOP per session and 10 FLOP per UTC day. Fees are estimates and may change before inclusion; balance checks retain a 25% fee safety margin. Review the offer minimum, selected escrow, and fee estimate before confirming. The wallet also supports `/faucet`, `/balance`, and `/wallet`.
+The setup program creates these wallet values when you choose the paid route. `FLOP_DIRECT_MAX_FLOP` is the default maximum escrow allowed for a manual request (up to 100 FLOP); `/infer --max-flop <amount> <prompt>` overrides it for one request. The bot selects the current verified offer's minimum plus 0.05 FLOP, so the escrow can vary as offers and requests change. Scheduled inference searches for offers whose minimum plus buffer fits within a 2 FLOP escrow ceiling, then caps escrow plus the estimated opening fee at 2 FLOP per session and 10 FLOP per machine-local day. Fees are estimates and may change before inclusion; balance checks retain a 25% fee safety margin. Review the offer minimum, selected escrow, and fee estimate before confirming. The wallet also supports `/faucet`, `/balance`, and `/wallet`.
 
 ## Start the bot
 
@@ -113,7 +113,7 @@ For a production-style compiled launch, run `npm run build` followed by `npm sta
 - `/stats` — show local inference outcomes, including the free/unscored trial count.
 - `/pause` and `/resume` — pause or resume inference actions.
 
-When `FLOP_AUTO_INFER_ENABLED=true`, FLOPPY can schedule 3–5 random paid Testnet prompts daily between 08:00 and 22:00 UTC. This is off by default and is a separate opt-in from manual per-request spend confirmation. Scheduled sessions only proceed with miners whose signed-offer minimum plus buffer fits within a 2 FLOP escrow ceiling. Escrow plus the estimated opening fee is capped at 2 FLOP per session and 10 FLOP per UTC day. The scheduler checks wallet balance against a live fee estimate plus a 25% safety margin and does not resubmit an unresolved result.
+When `FLOP_AUTO_INFER_ENABLED=true`, FLOPPY can schedule 3–5 random paid Testnet prompts daily between 08:00 and 22:00 machine-local time. This is off by default and is a separate opt-in from manual per-request spend confirmation. Scheduled sessions only proceed with miners whose signed-offer minimum plus buffer fits within a 2 FLOP escrow ceiling. Escrow plus the estimated opening fee is capped at 2 FLOP per session and 10 FLOP per machine-local day. The scheduler checks wallet balance against a live fee estimate plus a 25% safety margin and does not resubmit an unresolved result.
 
 ## Safety and limits
 
