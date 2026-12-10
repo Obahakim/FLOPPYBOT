@@ -10,9 +10,9 @@ The free route sends OpenAI-compatible requests to `https://broker.testnet.flop.
 
 ### Paid Testnet inference
 
-The paid route uses a local FLOP wallet and CLI 0.11.0's signed-offer path (`flop session run --via offer`). FLOPPY first checks the Testnet picker; if it is unavailable or its candidate fails preflight, FLOPPY tries ready miners from the independent FLOPMesh community feed. Before asking you to confirm a spend, it verifies a current signed offer at Testnet finality and checks the miner's fresh, chain-bound readiness proof against the registered model identity. The selected offer feed is then passed to the CLI, which requires a matching signed offer and never falls back to a force-open.
+The paid route uses a local FLOP wallet and CLI 0.11.1's signed-offer path (`flop session run --via offer`). FLOPPY first checks the Testnet picker; if it is unavailable or its candidate fails preflight, FLOPPY tries ready miners from the independent FLOPMesh community feed. Before asking you to confirm a spend, it verifies a current signed offer at Testnet finality and checks the miner's fresh, chain-bound readiness proof against the registered model identity. The selected offer feed is then passed to the CLI, which requires a matching signed offer and never falls back to a force-open.
 
-The miner is selected per request and is not pinned in setup. Manual `/infer` uses the verified offer's minimum escrow plus a fixed 0.05 FLOP buffer, bounded by `FLOP_DIRECT_MAX_FLOP`. Before confirmation, FLOPPY quotes the matching signed-offer open call's current network fee and requires free balance for the escrow, that fee estimate, and a 25% safety margin; it re-quotes before submission and stops if the estimate rises. Testnet transaction fees can be significant and may change. A missing, expired, unsuitable, or unready candidate, unavailable fee quote, or insufficient balance is stopped before submission. Cooperative close can pay the full selected escrow. Successful responses include the serving miner, channel, verified turns, and settlement transaction when reported.
+The miner is selected per request and is not pinned in setup. Manual `/infer` uses the verified offer's minimum escrow plus a 0.05 FLOP buffer. The default maximum is 100 FLOP and can be overridden for an individual paid request with `/infer --max-flop <amount> <prompt>`; the selected escrow still follows that request's verified offer, not a fixed 3.5 FLOP minimum. Before confirmation, FLOPPY quotes the matching signed-offer open call's current network fee and requires free balance for the escrow, that fee estimate, and a 25% safety margin; it re-quotes before submission and stops if the estimate rises. Testnet transaction fees can be significant and may change. A missing, expired, unsuitable, or unready candidate, unavailable fee quote, or insufficient balance is stopped before submission. Cooperative close can pay the full selected escrow. Successful responses include the serving miner, channel, verified turns, and settlement transaction when reported.
 
 **Testnet phase notice:** the official Testnet status currently describes an unscored opening with voucher earning and trading disabled. Paid and settled inference can exercise the agent's settlement path, but it does not earn voucher/airdrop credit until FLOP announces the scored phase. See the [official Testnet status](https://flop.finance/testnet/).
 
@@ -82,10 +82,10 @@ FLOP_KEYSTORE_PATH=.data/agent-did.json
 FLOP_DID_KEYSTORE_PATH=.data/agent-did.json
 FLOP_DID=did:key:...
 FLOP_KEY_PASSWORD=your-local-keystore-password
-FLOP_DIRECT_MAX_FLOP=3.5
+FLOP_DIRECT_MAX_FLOP=100
 ```
 
-The setup program creates these wallet values when you choose the paid route. `FLOP_DIRECT_MAX_FLOP` is the maximum escrow target for manual inference; the selected escrow is the verified offer minimum plus 0.05 FLOP. Opt-in scheduled inference retains the configured target. Review the offer minimum, selected escrow, and fee estimate before confirming. The wallet also supports `/faucet`, `/balance`, and `/wallet`.
+The setup program creates these wallet values when you choose the paid route. `FLOP_DIRECT_MAX_FLOP` is the default maximum escrow allowed for a request (up to 100 FLOP); `/infer --max-flop <amount> <prompt>` overrides it for one request. The bot selects the current verified offer's minimum plus 0.05 FLOP, so the escrow can vary as offers and requests change. Scheduled inference also follows the current offer minimum plus the buffer and remains subject to the 17.5 FLOP daily escrow cap and live balance/fee checks. Review the offer minimum, selected escrow, and fee estimate before confirming. The wallet also supports `/faucet`, `/balance`, and `/wallet`.
 
 ## Start the bot
 
@@ -103,6 +103,7 @@ For a production-style compiled launch, run `npm run build` followed by `npm sta
 - `/route [free|paid]` — switch inference routes.
 - `/models` — discover and display available models from the Testnet broker catalog.
 - `/infer <prompt>` — send a prompt through the selected route. Paid inference requires per-request spend confirmation.
+- `/infer --max-flop <amount> <prompt>` — override the default escrow maximum for one paid request; the amount must be greater than 0 and no more than 100 FLOP.
 - `/network [testnet|devnet]` — select the network for wallet, faucet, balance, and status commands.
 - `/faucet` — request funds on the selected network; requires a wallet and local signing confirmation. After 10 queue-full refusals that confirm nothing was paid, the bot asks before continuing retries every 20 seconds.
 - `/faucet stop` — stop an approved background retry loop.

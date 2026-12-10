@@ -138,13 +138,11 @@ export type FeeQuotedTestnetMiner = EscrowSelectedTestnetMiner & {
   estimatedOpenFeeRaw: string;
 };
 
-type EscrowSelection = 'offer-minimum-plus-buffer' | 'configured-target';
 const directOfferEscrowBufferRaw = 50_000_000_000_000_000n;
 
 async function validateTestnetMiner(
   miner: PickedTestnetMiner,
   modelDetails: TestnetModelDetails,
-  escrowSelection: EscrowSelection,
 ): Promise<FeeQuotedTestnetMiner> {
   if (miner.model !== TESTNET_DIRECT_MODEL) throw new Error(`Unexpected model ${miner.model}.`);
   if (miner.modelHash && miner.modelHash.toLowerCase() !== modelDetails.hash.toLowerCase()) {
@@ -166,9 +164,7 @@ async function validateTestnetMiner(
   }, fetch, AbortSignal.timeout(25_000), 2);
   const offerMinimumRaw = parseOfferBigInt(offer.minEscrow, 'minimum escrow');
   const targetEscrowRaw = flopAmountToRaw(miner.maxFlop);
-  const escrowRaw = escrowSelection === 'offer-minimum-plus-buffer'
-    ? offerMinimumRaw + directOfferEscrowBufferRaw
-    : targetEscrowRaw;
+  const escrowRaw = offerMinimumRaw + directOfferEscrowBufferRaw;
   if (offerMinimumRaw > targetEscrowRaw) {
     throw new Error(`The signed offer minimum ${rawToFlopAmount(offerMinimumRaw)} FLOP exceeds the ${miner.maxFlop} FLOP escrow target.`);
   }
@@ -321,8 +317,7 @@ function rawToFlopAmount(raw: bigint): string {
 }
 
 export async function selectTestnetMiner(
-  targetFlop = '3.5',
-  escrowSelection: EscrowSelection = 'offer-minimum-plus-buffer',
+  targetFlop = '100',
 ): Promise<FeeQuotedTestnetMiner> {
   const modelDetails = await getTestnetModelDetails();
   await computeChannel.ready();
@@ -331,7 +326,7 @@ export async function selectTestnetMiner(
   try {
     const candidate = await pickTestnetMiner(targetFlop);
     try {
-      return await validateTestnetMiner(candidate, modelDetails, escrowSelection);
+      return await validateTestnetMiner(candidate, modelDetails);
     } catch (error) {
       failures.push(`${candidate.source} candidate ${candidate.miner}: ${errorMessage(error)}`);
     }
@@ -343,7 +338,7 @@ export async function selectTestnetMiner(
     const candidates = await getFlopMeshTestnetMiners(targetFlop);
     for (const candidate of candidates) {
       try {
-        return await validateTestnetMiner(candidate, modelDetails, escrowSelection);
+        return await validateTestnetMiner(candidate, modelDetails);
       } catch (error) {
         failures.push(`${candidate.source} candidate ${candidate.miner}: ${errorMessage(error)}`);
       }

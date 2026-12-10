@@ -22,7 +22,7 @@ const schema = z.object({
   FLOP_DIRECT_MAX_FLOP: z.string()
     .regex(/^(?:0|[1-9]\d*)(?:\.\d+)?$/)
     .refine((value) => Number(value) > 0 && Number(value) <= 100)
-    .default('3.5'),
+    .default('100'),
 });
 
 const parsed = schema.safeParse(process.env);

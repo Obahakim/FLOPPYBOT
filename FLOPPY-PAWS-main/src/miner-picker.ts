@@ -13,7 +13,7 @@ export type PickedTestnetMiner = {
   modelHash?: string;
 };
 
-export async function pickTestnetMiner(targetFlop = '3.5'): Promise<PickedTestnetMiner> {
+export async function pickTestnetMiner(targetFlop = '100'): Promise<PickedTestnetMiner> {
   const url = new URL(pickerUrl);
   url.searchParams.set('model', TESTNET_DIRECT_MODEL);
   url.searchParams.set('flop', targetFlop);
@@ -61,7 +61,7 @@ export async function pickTestnetMiner(targetFlop = '3.5'): Promise<PickedTestne
   };
 }
 
-export async function getFlopMeshTestnetMiners(targetFlop = '3.5'): Promise<PickedTestnetMiner[]> {
+export async function getFlopMeshTestnetMiners(targetFlop = '100'): Promise<PickedTestnetMiner[]> {
   let response: Response;
   try {
     response = await fetch(flopMeshLiveUrl, {

@@ -97,6 +97,7 @@ bot.command('help', async (ctx) => {
     '/pause — disable inference actions',
     '/resume — enable inference actions',
     '/infer <prompt> — request inference through the selected route',
+    '/infer --max-flop <amount> <prompt> — override the default escrow maximum for one paid request (up to 100 FLOP)',
     '/models — discover models from the Testnet broker catalog',
     `Daily automatic paid Testnet inference: ${config.FLOP_AUTO_INFER_ENABLED ? 'enabled when the paid route is selected' : 'disabled'}.`,
     '/network [testnet|devnet] — select the network for wallet and status commands',
@@ -423,7 +424,7 @@ async function runScheduledAutoInference(jobIndex: number): Promise<void> {
   let address: string;
   let balance: Awaited<ReturnType<typeof accountBalance>>;
   try {
-    miner = await selectTestnetMiner(config.FLOP_DIRECT_MAX_FLOP, 'configured-target');
+    miner = await selectTestnetMiner(config.FLOP_DIRECT_MAX_FLOP);
     escrowRaw = flopToRaw(miner.maxFlop);
     if (schedule.spentRaw && BigInt(schedule.spentRaw) + escrowRaw > dailyAutoEscrowCap) {
       schedule.stopped = true;
@@ -431,15 +432,6 @@ async function runScheduledAutoInference(jobIndex: number): Promise<void> {
       job.status = 'skipped';
       await saveTodaySchedule(schedule);
       await notifyAutoInference(`Automatic inference stopped for today: the remaining daily escrow budget is below the selected ${miner.maxFlop} FLOP session amount. Daily escrow cap is 17.5 FLOP.`);
-      busy = false;
-      return;
-    }
-    if (escrowRaw < 3_500_000_000_000_000_000n) {
-      schedule.stopped = true;
-      schedule.stoppedReason = 'configuration';
-      job.status = 'skipped';
-      await saveTodaySchedule(schedule);
-      await notifyAutoInference(`Automatic inference stopped for today: the selected escrow is ${miner.maxFlop} FLOP, below the 3.5 FLOP minimum for scheduled Testnet sessions. Update FLOP_DIRECT_MAX_FLOP to at least 3.5.`);
       busy = false;
       return;
     }
@@ -1146,7 +1138,24 @@ bot.command('stats', async (ctx) => {
 });
 
 bot.command('infer', async (ctx) => {
-  const prompt = ctx.match.trim();
+  let prompt = ctx.match.trim();
+  let escrowMaximum = config.FLOP_DIRECT_MAX_FLOP;
+  if (inferenceRoute === 'paid' && /^--max-flop(?:\s|=)/i.test(prompt)) {
+    const match = prompt.match(/^--max-flop(?:\s+|=)(\S+)\s+([\s\S]+)$/i);
+    if (!match) {
+      return ctx.reply('Usage: /infer --max-flop <amount up to 100> <prompt>');
+    }
+    const requestedMaximum = match[1];
+    const requestPrompt = match[2];
+    if (!requestedMaximum || !requestPrompt) {
+      return ctx.reply('Usage: /infer --max-flop <amount up to 100> <prompt>');
+    }
+    if (!/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(requestedMaximum) || Number(requestedMaximum) <= 0 || Number(requestedMaximum) > 100) {
+      return ctx.reply('The per-request escrow maximum must be greater than 0 and no more than 100 FLOP.');
+    }
+    escrowMaximum = requestedMaximum;
+    prompt = requestPrompt.trim();
+  }
   if (!prompt) return ctx.reply('Usage: /infer <prompt>');
   if (prompt.length > 1500) return ctx.reply('Prompt is too long (limit: 1,500 characters).');
   if (paused) return ctx.reply('FLOPPY is paused. Use /resume first.');
@@ -1158,7 +1167,7 @@ bot.command('infer', async (ctx) => {
     }
     busy = true;
     try {
-      const miner = await selectTestnetMiner(config.FLOP_DIRECT_MAX_FLOP);
+      const miner = await selectTestnetMiner(escrowMaximum);
       const { freeRaw, requiredRaw } = await paidInferenceBalance(miner);
       if (freeRaw < requiredRaw) {
         busy = false;

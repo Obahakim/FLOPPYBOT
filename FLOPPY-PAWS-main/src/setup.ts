@@ -100,7 +100,7 @@ async function main(): Promise<void> {
   }
 
   const paidMaxFlop = inferenceRoute === 'paid'
-    ? await askValue('Per-request paid Testnet escrow target in FLOP', current('FLOP_DIRECT_MAX_FLOP') ?? '3.5', validateDirectEscrow)
+    ? await askValue('Default maximum paid Testnet escrow per request in FLOP (Telegram /infer can override this)', current('FLOP_DIRECT_MAX_FLOP') ?? '100', validateDirectEscrow)
     : undefined;
   const autoInferEnabled = inferenceRoute === 'paid'
     ? await askChoice(
