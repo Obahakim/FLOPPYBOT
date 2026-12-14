@@ -54,8 +54,9 @@ export async function pickTestnetMiner(targetFlop = '100'): Promise<PickedTestne
   if (model !== TESTNET_DIRECT_MODEL) throw new Error('Testnet miner picker returned an unexpected model.');
   const endpointIssue = validateEndpoint(endpoint);
   if (endpointIssue) throw new Error(`Testnet miner picker returned an invalid endpoint: ${endpointIssue}`);
-  if (maxFlopRaw === undefined || maxFlopRaw <= 0n || maxFlopRaw > targetRaw) {
-    throw new Error(`Testnet miner picker returned an invalid escrow amount or exceeded the ${targetFlop} FLOP target.`);
+  if (maxFlopRaw === undefined || maxFlopRaw <= 0n) throw new Error('Testnet miner picker returned an invalid escrow amount.');
+  if (maxFlopRaw > targetRaw) {
+    throw new Error(`Testnet miner picker returned a ${maxFlop} FLOP escrow, above the requested ${targetFlop} FLOP cap.`);
   }
   return {
     miner,

@@ -8,7 +8,7 @@ import { promisify } from 'node:util';
 import { config } from './config.js';
 import { discoverTestnetBrokerModels, runTestnetBrokerInference } from './broker.js';
 import { inspectAgentIdentity } from './did.js';
-import { accountBalance, hasKeystore, networkStatus, quoteDirectMinerOpenFee, requestFaucet, runDirectMinerInference, selectTestnetMiner, walletAddress, type FeeQuotedTestnetMiner, type GatewayNetwork } from './flop.js';
+import { accountBalance, hasKeystore, networkStatus, quoteDirectMinerOpenFee, requestFaucet, runDirectMinerInference, selectFlopMeshTestnetMiner, selectTestnetMiner, walletAddress, type FeeQuotedTestnetMiner, type GatewayNetwork } from './flop.js';
 import { inferenceStats, recordInferenceFinished, recordInferenceStarted } from './usage.js';
 import { getTodaySchedule, localDateKey, nextLocalMorning, randomPrompt, saveTodaySchedule, type AutoInferenceDay } from './auto-infer-scheduler.js';
 
@@ -52,6 +52,7 @@ const perAutoInferenceSpendCapRaw = 2_000_000_000_000_000_000n;
 const paidFeeSafetyMarginPercent = 25n;
 const paidFeeSafetyMarginDivisor = 100n;
 const paidFeeExtraReserve = 20_000_000_000_000_000n;
+const paidFeeIncreaseToleranceRaw = 500_000_000_000_000_000n;
 
 bot.use(async (ctx, next) => {
   if (ctx.from?.id !== config.TELEGRAM_OWNER_ID || ctx.chat?.type !== 'private') return;
@@ -1232,7 +1233,7 @@ bot.command('infer', async (ctx) => {
     }
     busy = true;
     try {
-      const miner = await selectTestnetMiner(escrowMaximum);
+      const miner = await selectFlopMeshTestnetMiner(escrowMaximum);
       const { freeRaw, requiredRaw } = await paidInferenceBalance(miner);
       if (freeRaw < requiredRaw) {
         busy = false;
@@ -1241,7 +1242,7 @@ bot.command('infer', async (ctx) => {
       const id = randomUUID();
       pendingDirectRequest = { id, prompt, miner };
       return await ctx.reply(
-        `Paid Testnet inference via signed offer. ${miner.source} selected ${miner.miner} (${miner.model}). FLOPPY verified a current signed offer and a fresh readiness proof for that miner before confirmation. ${paidSpendDescription(miner)} A cooperative close can pay the full escrow. Confirm spend?`,
+        `Paid Testnet inference via signed offer. ${miner.source} selected ${miner.miner} (${miner.model}). FLOPPY verified a current signed offer and a fresh readiness proof for that miner before confirmation. ${paidSpendDescription(miner)} A refreshed network-fee estimate may increase the total cost by up to 0.5 FLOP; larger increases or an insufficient balance cancel without submission. A cooperative close can pay the full escrow. Confirm spend?`,
         { reply_markup: new InlineKeyboard().text('Confirm spend', `direct:confirm:${id}`).text('Cancel', `direct:cancel:${id}`) },
       );
     } catch (error) {
@@ -1307,8 +1308,9 @@ bot.callbackQuery(/^direct:confirm:(.+)$/, async (ctx) => {
   try {
     const feeEstimateRaw = await quoteDirectMinerOpenFee(pending.miner);
     const confirmedFeeRaw = BigInt(pending.miner.estimatedOpenFeeRaw);
-    if (feeEstimateRaw > confirmedFeeRaw) {
-      await ctx.reply(`The live network-fee estimate increased from ${rawToFlop(confirmedFeeRaw)} to ${rawToFlop(feeEstimateRaw)} FLOP after confirmation. No transaction was submitted. Send /infer again to review the updated spend estimate.`);
+    if (feeEstimateRaw > confirmedFeeRaw + paidFeeIncreaseToleranceRaw) {
+      const increaseRaw = feeEstimateRaw - confirmedFeeRaw;
+      await ctx.reply(`The live network-fee estimate increased by ${rawToFlop(increaseRaw)} FLOP (from ${rawToFlop(confirmedFeeRaw)} to ${rawToFlop(feeEstimateRaw)}), above the 0.5 FLOP tolerance. No transaction was submitted. Send /infer again to review the updated spend estimate.`);
       return;
     }
     const miner = { ...pending.miner, estimatedOpenFeeRaw: feeEstimateRaw.toString() };

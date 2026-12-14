@@ -29,8 +29,9 @@ async function main(): Promise<void> {
     const value = process.env[name] ?? saved[name];
     return value?.trim() || undefined;
   };
-  process.env.FLOP_RPC_TIMEOUT_MS = current('FLOP_RPC_TIMEOUT_MS') ?? '30000';
-
+  process.env.FLOP_RPC_URL = current('FLOP_RPC_URL') ?? 'wss://testnet.flop.network';
+  process.env.FLOP_RPC_FALLBACK_URL = current('FLOP_RPC_FALLBACK_URL') ?? 'wss://testnet.flop.network';
+  process.env.FLOP_RPC_TIMEOUT_MS = current('FLOP_RPC_TIMEOUT_MS') ?? '120000';
   const inferenceRoute = await askChoice(
     'Inference route',
     ['free', 'paid'] as const,
@@ -100,7 +101,7 @@ async function main(): Promise<void> {
   }
 
   const paidMaxFlop = inferenceRoute === 'paid'
-    ? await askValue('Default maximum paid Testnet escrow per request in FLOP (Telegram /infer can override this)', current('FLOP_DIRECT_MAX_FLOP') ?? '100', validateDirectEscrow)
+    ? await askValue('Default maximum paid Testnet escrow per request in FLOP (Telegram /infer can override this)', current('FLOP_DIRECT_MAX_FLOP') ?? '2', validateDirectEscrow)
     : undefined;
   const autoInferEnabled = inferenceRoute === 'paid'
     ? await askChoice(
@@ -118,6 +119,9 @@ async function main(): Promise<void> {
     TELEGRAM_BOT_TOKEN: botToken,
     TELEGRAM_OWNER_ID: ownerId,
     FLOP_CLI_ENTRY: cliEntry,
+    FLOP_RPC_URL: process.env.FLOP_RPC_URL ?? 'wss://testnet.flop.network',
+    FLOP_RPC_FALLBACK_URL: process.env.FLOP_RPC_FALLBACK_URL ?? 'wss://testnet.flop.network',
+    FLOP_RPC_TIMEOUT_MS: process.env.FLOP_RPC_TIMEOUT_MS ?? '120000',
     FLOP_INFERENCE_ROUTE: inferenceRoute,
     FLOP_AUTO_INFER_ENABLED: String(autoInferEnabled),
     ...(brokerKey ? { FLOP_TESTNET_BROKER_KEY: brokerKey, FLOP_TESTNET_MODEL: selectedModel! } : {}),
@@ -131,10 +135,10 @@ async function main(): Promise<void> {
   };
 
   await writeEnv(envText, envValues, [
-    'FLOP_DIRECT_MINER_SS58',
     'FLOP_DIRECT_MODEL',
-    'FLOP_DIRECT_ENDPOINT',
     'FLOP_DIRECT_AUTH_TOKEN_ENV',
+    'FLOP_DIRECT_MINER_SS58',
+    'FLOP_DIRECT_ENDPOINT',
   ]);
   baseConfigurationSaved = true;
   console.log(inferenceRoute === 'paid'
@@ -329,7 +333,12 @@ async function runCli(
 ): Promise<{ stdout: string; stderr: string }> {
   const entry = resolve(cliEntry);
   try {
-    return await execFileAsync(process.execPath, [entry, '--rpc-timeout', process.env.FLOP_RPC_TIMEOUT_MS ?? '30000', ...args], {
+    return await execFileAsync(process.execPath, [
+      entry,
+      '--rpc', process.env.FLOP_RPC_URL ?? 'wss://testnet.flop.network',
+      '--rpc-timeout', process.env.FLOP_RPC_TIMEOUT_MS ?? '120000',
+      ...args,
+    ], {
       env: { ...process.env, ...(password ? { FLOP_KEY_PASSWORD: password } : {}) },
       windowsHide: true,
       timeout,

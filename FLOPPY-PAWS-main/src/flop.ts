@@ -10,31 +10,136 @@ import { directOfferEscrowBufferRaw, getFlopMeshTestnetMiners, pickTestnetMiner,
 const execFileAsync = promisify(execFile);
 export type GatewayNetwork = 'testnet' | 'devnet';
 
-async function execute(args: string[], timeout = 120_000): Promise<{ stdout: string; stderr: string }> {
-  const { stdout, stderr } = await execFileAsync(process.execPath, [
-    resolve(config.FLOP_CLI_ENTRY),
-    '--rpc-timeout', String(config.FLOP_RPC_TIMEOUT_MS),
-    ...args,
-  ], {
-    timeout,
-    windowsHide: true,
-    maxBuffer: 1024 * 1024,
-    env: {
-      ...process.env,
-      ...(config.FLOP_KEY_PASSWORD ? { FLOP_KEY_PASSWORD: config.FLOP_KEY_PASSWORD } : {}),
-      FLOP_RPC_TIMEOUT_MS: String(config.FLOP_RPC_TIMEOUT_MS),
-    },
-  });
-  return { stdout: stdout.trim(), stderr: stderr.trim() };
+function rpcEndpoints(): string[] {
+  return [...new Set([config.FLOP_RPC_URL, config.FLOP_RPC_FALLBACK_URL].filter(Boolean))];
 }
 
-async function run(args: string[], timeout = 30_000): Promise<string> {
-  const { stdout, stderr } = await execute(args, timeout);
+function isRpcConnectionError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const details = [
+    Reflect.get(error, 'message'),
+    Reflect.get(error, 'code'),
+    Reflect.get(error, 'stderr'),
+    Reflect.get(error, 'stdout'),
+  ].filter((value): value is string => typeof value === 'string').join('\n');
+  return /RPC unreachable|unable to initialize the API|unable to retrieve header|header was not found in the database|api called for an unknown block|unknown block|failed HTTP request|\[429\]|too many requests|ErrorEvent|disconnected from|could not connect|timed out|timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH/i.test(details);
+}
+
+function isRetryableReadError(error: unknown): boolean {
+  return isRpcConnectionError(error) || /(?:HTTP\s+503|service unavailable)/i.test(cliErrorDetails(error));
+}
+
+function isUnresolvedBlockError(error: unknown): boolean {
+  return /unable to retrieve header|header was not found in the database|api called for an unknown block|unknown block/i.test(cliErrorDetails(error));
+}
+
+function shouldRetryRead(error: unknown): boolean {
+  return isUnresolvedBlockError(error) || /(?:HTTP\s+503|service unavailable)/i.test(cliErrorDetails(error));
+}
+
+function waitBeforeRetry(attempt: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 300 * attempt));
+}
+
+function cliErrorDetails(error: unknown): string {
+  if (!error || typeof error !== 'object') return errorMessage(error);
+  return [
+    Reflect.get(error, 'message'),
+    Reflect.get(error, 'stderr'),
+    Reflect.get(error, 'stdout'),
+  ].filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
+    .map((value) => value.trim())
+    .join('\n')
+    .slice(0, 1_200);
+}
+
+async function withTestnetApi<T>(
+  expectedGenesisHash: string,
+  operation: (api: Awaited<ReturnType<typeof connectFlopApi>>) => Promise<T>,
+): Promise<T> {
+  const failures: string[] = [];
+  const endpoints = rpcEndpoints();
+  for (let index = 0; index < endpoints.length; index += 1) {
+    const rpc = endpoints[index]!;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      let api: Awaited<ReturnType<typeof connectFlopApi>> | undefined;
+      try {
+        api = await connectFlopApi(rpc, undefined, { expectedGenesisHash });
+        return await operation(api);
+      } catch (error) {
+        if (!isRetryableReadError(error)) throw error;
+        if (attempt < 3 && shouldRetryRead(error)) {
+          console.warn(`Testnet RPC returned an unknown block; retrying the read (${attempt}/3).`);
+          await waitBeforeRetry(attempt);
+          continue;
+        }
+        failures.push(`${rpc}: ${errorMessage(error)}`);
+        if (index === endpoints.length - 1) {
+          throw new Error(`All configured FLOP RPC endpoints failed. ${failures.join(' | ')}`);
+        }
+        console.warn('Primary FLOP RPC failed during a Testnet read; trying the configured fallback.');
+        break;
+      } finally {
+        if (api) await api.disconnect();
+      }
+    }
+  }
+  throw new Error(`Unable to connect to a verified Testnet RPC endpoint. ${failures.join(' | ')}`);
+}
+
+async function execute(
+  args: string[],
+  timeout = 120_000,
+  allowRpcFallback = true,
+): Promise<{ stdout: string; stderr: string }> {
+  const endpoints = rpcEndpoints();
+  const failures: string[] = [];
+  for (let index = 0; index < endpoints.length; index += 1) {
+    const rpc = endpoints[index]!;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      try {
+        const { stdout, stderr } = await execFileAsync(process.execPath, [
+          resolve(config.FLOP_CLI_ENTRY),
+          '--rpc', rpc,
+          '--rpc-timeout', String(config.FLOP_RPC_TIMEOUT_MS),
+          ...args,
+        ], {
+          timeout,
+          windowsHide: true,
+          maxBuffer: 1024 * 1024,
+          env: {
+            ...process.env,
+            ...(config.FLOP_KEY_PASSWORD ? { FLOP_KEY_PASSWORD: config.FLOP_KEY_PASSWORD } : {}),
+            FLOP_RPC_TIMEOUT_MS: String(config.FLOP_RPC_TIMEOUT_MS),
+          },
+        });
+        return { stdout: stdout.trim(), stderr: stderr.trim() };
+      } catch (error) {
+        if (!allowRpcFallback || !isRetryableReadError(error)) throw error;
+        if (attempt < 3 && shouldRetryRead(error)) {
+          console.warn(`Testnet RPC returned an unknown block; retrying the read (${attempt}/3).`);
+          await waitBeforeRetry(attempt);
+          continue;
+        }
+        if (!isRpcConnectionError(error)) throw error;
+        failures.push(`${rpc}: ${cliErrorDetails(error)}`);
+        if (index < endpoints.length - 1) {
+          console.warn('Primary FLOP RPC unavailable; trying the configured fallback.');
+        }
+        break;
+      }
+    }
+  }
+  throw new Error(`All configured FLOP RPC endpoints failed. ${failures.join(' | ')}`);
+}
+
+async function run(args: string[], timeout = 30_000, allowRpcFallback = true): Promise<string> {
+  const { stdout, stderr } = await execute(args, timeout, allowRpcFallback);
   return [stdout, stderr].filter(Boolean).join('\n');
 }
 
-async function runJson<T>(args: string[], timeout = 30_000): Promise<T> {
-  const { stdout } = await execute([...args, '--json'], timeout);
+async function runJson<T>(args: string[], timeout = 30_000, allowRpcFallback = true): Promise<T> {
+  const { stdout } = await execute([...args, '--json'], timeout, allowRpcFallback);
   try {
     return JSON.parse(stdout) as T;
   } catch {
@@ -63,8 +168,7 @@ async function getTestnetModelDetails(): Promise<TestnetModelDetails> {
   const profile = getFlopNetworkProfile('testnet');
   const expectedGenesisHash = profile.expectedGenesisHash;
   if (!expectedGenesisHash) throw new Error('The Testnet profile has no pinned genesis hash.');
-  const api = await connectFlopApi(profile.rpc, undefined, { expectedGenesisHash });
-  try {
+  return withTestnetApi(expectedGenesisHash, async (api) => {
     const model = await new OnChainModelRegistry(api).getModelByName('Qwen/Qwen3-8B');
     if (!model) throw new Error(`The registered Testnet model ${TESTNET_DIRECT_MODEL} was not found.`);
     const modelHash = hexToBytes(model.hash);
@@ -101,9 +205,7 @@ async function getTestnetModelDetails(): Promise<TestnetModelDetails> {
         backendModelName: model.name,
       },
     };
-  } finally {
-    await api.disconnect();
-  }
+  });
 }
 
 type TestnetOfferTerms = {
@@ -225,19 +327,17 @@ export async function quoteDirectMinerOpenFee(miner: FeeQuotedTestnetMiner): Pro
 async function assertMinerHasAvailableCapacity(miner: string): Promise<void> {
   const profile = getFlopNetworkProfile('testnet');
   if (!profile.expectedGenesisHash) throw new Error('The Testnet profile has no pinned genesis hash.');
-  const api = await connectFlopApi(profile.rpc, undefined, { expectedGenesisHash: profile.expectedGenesisHash });
-  try {
+  await withTestnetApi(profile.expectedGenesisHash, async (api) => {
     const capacity = await computeChannel.readMinerCapacity(api, miner);
     if (capacity && !capacity.fits) {
       throw new Error(
-        `Miner capacity is fully reserved at finalized block ${capacity.block}: `
-        + `${capacity.free} G_n/s free, but a new channel requires ${capacity.rate} G_n/s. `
+        `Miner capacity check rejected a new channel at finalized block ${capacity.block} `
+        + `(${capacity.reason ?? 'unknown reason'}): ${capacity.free} G_n/s free of ${capacity.cap} G_n/s, `
+        + `${capacity.reserved} G_n/s reserved, and the channel requires ${capacity.rate} G_n/s. `
         + 'No session was submitted; choose another miner.',
       );
     }
-  } finally {
-    await api.disconnect();
-  }
+  });
 }
 
 async function estimateOfferOpenFee(
@@ -286,8 +386,7 @@ async function estimateOfferOpenFee(
   });
   const profile = getFlopNetworkProfile('testnet');
   if (!profile.expectedGenesisHash) throw new Error('The Testnet profile has no pinned genesis hash.');
-  const api = await connectFlopApi(profile.rpc, undefined, { expectedGenesisHash: profile.expectedGenesisHash });
-  try {
+  return withTestnetApi(profile.expectedGenesisHash, async (api) => {
     if (method === 'forceOpen') throw new Error('A force-open fee quote is not valid for this paid route.');
     const pallet = api.tx.computeChannel;
     if (!pallet) throw new Error('Testnet compute-channel calls are unavailable for fee quoting.');
@@ -300,9 +399,7 @@ async function estimateOfferOpenFee(
     const fee = BigInt(quote.partialFee.toString());
     if (fee <= 0n) throw new Error('The Testnet returned an invalid paid-session fee estimate.');
     return fee;
-  } finally {
-    await api.disconnect();
-  }
+  });
 }
 
 function parseOfferBigInt(value: unknown, label: string): bigint {
@@ -382,6 +479,24 @@ export async function selectTestnetMiner(
   throw new Error(`No paid Testnet miner passed signed-offer and live-readiness checks. ${failures.join(' | ')}`);
 }
 
+export async function selectFlopMeshTestnetMiner(targetFlop = '100'): Promise<FeeQuotedTestnetMiner> {
+  const modelDetails = await getTestnetModelDetails();
+  await computeChannel.ready();
+  const candidates = await getFlopMeshTestnetMiners(targetFlop);
+  const failures: string[] = [];
+  for (const candidate of candidates) {
+    try {
+      return await validateTestnetMiner(candidate, modelDetails);
+    } catch (error) {
+      failures.push(`${candidate.miner}: ${errorMessage(error)}`);
+    }
+  }
+  throw new Error(
+    `No FLOPMesh-discovered paid Testnet miner passed signed-offer and live-readiness checks `
+    + `within the ${targetFlop} FLOP escrow limit. ${failures.join(' | ')}`,
+  );
+}
+
 function hexToBytes(value: string): Uint8Array {
   if (!/^0x[0-9a-f]{64}$/i.test(value)) throw new Error('Expected a 32-byte hexadecimal value.');
   return Uint8Array.from(Buffer.from(value.slice(2), 'hex'));
@@ -397,7 +512,10 @@ function errorMessage(error: unknown): string {
 
 export async function walletAddress(): Promise<string> {
   const keystorePath = requireWalletConfiguration();
-  const result = await runJson<{ address?: string }>(['keys', 'inspect', keystorePath]);
+  const result = await runJson<{ address?: string }>(
+    ['keys', 'inspect', keystorePath],
+    config.FLOP_RPC_TIMEOUT_MS + 10_000,
+  );
   if (!result.address) throw new Error('The configured keystore did not contain a public address.');
   return result.address;
 }
@@ -417,14 +535,17 @@ export async function requestFaucet(address: string, network: GatewayNetwork, no
     '--password-env', 'FLOP_KEY_PASSWORD',
     'faucet', 'request', address,
     ...(nonce ? ['--nonce', nonce] : []),
-  ], 180_000);
+  ], 180_000, false);
 }
 
 export async function accountBalance(address: string, network: GatewayNetwork): Promise<{ source: 'rpc'; free: string; reserved: string }> {
   try {
     // Allow the CLI's bounded RPC connection attempts to finish and return its
     // structured error instead of having the parent kill it at the same time.
-    const balance = await runJson<{ free: string; reserved: string }>(['--network', network, 'balance', address], 120_000);
+    const balance = await runJson<{ free: string; reserved: string }>(
+      ['--network', network, 'balance', address],
+      config.FLOP_RPC_TIMEOUT_MS + 10_000,
+    );
     return { source: 'rpc', ...balance };
   } catch (rpcError) {
     const rpcMessage = rpcError instanceof Error ? rpcError.message : 'RPC query failed';
@@ -465,7 +586,7 @@ export async function runDirectMinerInference(prompt: string, miner: PickedTestn
     '--endpoint', miner.endpoint,
     '--json',
   ];
-  return runJson<DirectMinerResult>(args, 1_300_000);
+  return runJson<DirectMinerResult>(args, 1_300_000, false);
 }
 
 export async function hasKeystore(): Promise<boolean> {
