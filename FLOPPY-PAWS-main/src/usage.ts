@@ -16,6 +16,10 @@ export type Activity = {
   error?: string;
 };
 
+function channelIdFromError(error: string | undefined): string | undefined {
+  return error?.match(/\bchannel\b\s*:?\s*(0x[0-9a-f]{64})/i)?.[1];
+}
+
 async function readActivities(): Promise<Activity[]> {
   try {
     const value = JSON.parse(await readFile(activityPath, 'utf8')) as { activities?: unknown };
@@ -52,7 +56,8 @@ export async function recordInferenceFinished(
   if (!item) throw new Error('Inference activity record was not found.');
   item.finishedAt = new Date().toISOString();
   item.status = result.status;
-  if (result.channel) item.channel = result.channel;
+  const channel = result.channel ?? channelIdFromError(result.error);
+  if (channel) item.channel = channel;
   if (result.settleTx) item.settleTx = result.settleTx;
   if (result.error) item.error = result.error.slice(0, 500);
   await writeActivities(activities);
@@ -82,5 +87,6 @@ export async function inferenceStats(): Promise<{
 export async function unsettledInferenceReports(): Promise<Activity[]> {
   return (await readActivities())
     .filter((activity) => activity.status === 'pending' || activity.status === 'running')
+    .map((activity) => ({ ...activity, channel: activity.channel ?? channelIdFromError(activity.error) }))
     .sort((a, b) => a.startedAt.localeCompare(b.startedAt));
 }

@@ -123,7 +123,7 @@ function channelExpiryBlock(channel: any, api: Awaited<ReturnType<typeof selectH
   return undefined;
 }
 
-type ExplorerChannel = { channelId: string; agent: string; status: string };
+type ExplorerChannel = { channelId: string; agent: string; status: string; openedBlock?: string; escrow?: string };
 
 async function explorerWalletChannels(ownerAddress: string): Promise<ExplorerChannel[]> {
   const channels: ExplorerChannel[] = [];
@@ -151,7 +151,11 @@ async function explorerWalletChannels(ownerAddress: string): Promise<ExplorerCha
       if (typeof row.channelId !== 'string' || !/^0x[0-9a-f]{64}$/i.test(row.channelId)
         || typeof row.agent !== 'string' || typeof row.status !== 'string') continue;
       // Treat the server-side agent filter as a convenience, not as proof.
-      if (row.agent === ownerAddress) channels.push({ channelId: row.channelId, agent: row.agent, status: row.status });
+      if (row.agent === ownerAddress) channels.push({
+        channelId: row.channelId, agent: row.agent, status: row.status,
+        ...(typeof row.openedBlock === 'number' || typeof row.openedBlock === 'string' ? { openedBlock: String(row.openedBlock) } : {}),
+        ...(typeof row.escrow === 'string' ? { escrow: row.escrow } : {}),
+      });
     }
     const pageSize = body.data.length;
     const hasMore = body.pagination?.hasMore === true;
@@ -180,7 +184,7 @@ async function ownedChannels(
   catch (error) { explorerFailure = error; }
   if (explorerFailure && localIds.length === 0) throw explorerFailure;
   if (explorerFailure) console.warn(`FLOPScan is unavailable; checking ${localIds.length} locally recorded unsettled wallet channel(s) directly on chain.`);
-  const indexedChannels = [
+  const indexedChannels: ExplorerChannel[] = [
     ...explorerChannels,
     ...localIds.map((channelId) => ({ channelId, agent: ownerAddress, status: 'open' })),
   ].filter((channel, index, all) => all.findIndex((candidate) => candidate.channelId.toLowerCase() === channel.channelId.toLowerCase()) === index);
@@ -189,16 +193,30 @@ async function ownedChannels(
   for (const indexed of indexedChannels) {
     if (!['open', 'pendingack', 'pending_ack', 'pending-ack'].includes(indexed.status.toLowerCase())) continue;
     const option = await storage(indexed.channelId);
-    if (!option.isSome) continue;
+    if (!option.isSome) {
+      channels.push({
+        id: indexed.channelId, state: 'NotFoundAtRPC', openedAt: indexed.openedBlock ?? '',
+        currentBlock: block.toString(), escrow: indexed.escrow ?? '0', eligible: false,
+        eligibility: 'Explorer lists this wallet channel, but it is absent at the finalized RPC head; recovery skipped.',
+      });
+      continue;
+    }
     const channel = option.unwrap();
     // Explorer history selects the candidate IDs; finalized chain state is
     // authoritative for wallet ownership, liveness, expiry, and recovery.
-    if (channel.agentKey.toHex().toLowerCase() !== ownerKey) continue;
+    if (channel.agentKey.toHex().toLowerCase() !== ownerKey) {
+      channels.push({
+        id: indexed.channelId, state: 'OwnerMismatch', openedAt: indexed.openedBlock ?? '',
+        currentBlock: block.toString(), escrow: indexed.escrow ?? '0', eligible: false,
+        eligibility: 'Explorer and finalized on-chain ownership disagree; recovery skipped.',
+      });
+      continue;
+    }
     const state = channel.state.type;
-    if (state !== 'Open' && state !== 'PendingAck') continue;
     const openedAt = BigInt(channel.openedAt.toString());
     const expiryBlock = channelExpiryBlock(channel, api);
-    const eligible = expiryBlock !== undefined && block > expiryBlock;
+    const supported = state === 'Open' || state === 'PendingAck';
+    const eligible = supported && expiryBlock !== undefined && block > expiryBlock;
     channels.push({
       id: indexed.channelId,
       state,
@@ -207,7 +225,8 @@ async function ownedChannels(
       currentBlock: block.toString(),
       escrow: amountText(BigInt(channel.escrow.toString())),
       eligible,
-      eligibility: expiryBlock === undefined ? 'expiry is not exposed by this runtime state; skipped safely'
+      eligibility: !supported ? 'not an open recoverable channel'
+        : expiryBlock === undefined ? 'expiry is not exposed by this runtime state; skipped safely'
         : eligible ? 'expired at finalized head' : 'not expired yet',
     });
   }

@@ -1307,13 +1307,21 @@ async function sendRecoveryScan(chatId: number): Promise<void> {
     const lines = open.slice(0, 24).map((channel) => (
       `${channel.id} · ${channel.state} · expiry ${channel.expiryBlock ?? 'unknown'} · head ${channel.currentBlock} · ${channel.eligibility}`
     ));
+    const unresolvedWithoutId = reports.filter(({ channel }) => !channel);
+    const reconciledLines = reconciled.filter(({ channel }) => channel && channel.state !== 'Open' && channel.state !== 'PendingAck').slice(0, 8)
+      .map(({ report, channel }) => `Reconciled ${report.channel} · model=${report.model} · chain=${channel!.state} · ${channel!.eligibility}`);
+    const noIdLines = unresolvedWithoutId.slice(0, 8)
+      .map((report) => `No channel ID persisted · session=${report.id} · model=${report.model} · status=${report.status} · started=${report.startedAt}${report.error ? ` · ${report.error}` : ''}`);
     if (open.length > lines.length) lines.push(`…and ${open.length - lines.length} more open channel(s).`);
     const body = [
       `Testnet recovery scan for ${scan.wallet} at finalized block ${scan.block}.`,
       `Open channels found on-chain: ${open.length}; expired and eligible: ${eligible.length}.`,
       `Free FLOP gas balance: ${scan.freeFlop} FLOP. Minimum recovery reserve: ${config.FLOP_RECOVERY_MIN_FREE_FLOP} FLOP.`,
       `Role 1 unsettled reports: ${reports.length}; with channel IDs: ${reconciled.length}; matched to on-chain records: ${reconciled.filter(({ channel }) => channel).length}.`,
-      ...reconciled.slice(0, 8).map(({ report, channel }) => `Reported ${report.channel} · model=${report.model} · session=${report.id} · ${channel ? `chain=${channel.state}, expiry=${channel.expiryBlock ?? 'unknown'}, head=${channel.currentBlock}, ${channel.eligibility}` : 'not present in current wallet channel state'}`),
+      ...reconciled.filter(({ channel }) => channel?.state === 'Open' || channel?.state === 'PendingAck').slice(0, 8)
+        .map(({ report, channel }) => `Reported ${report.channel} · model=${report.model} · session=${report.id} · chain=${channel!.state}, expiry=${channel!.expiryBlock ?? 'unknown'}, head=${channel!.currentBlock}, ${channel!.eligibility}`),
+      ...reconciledLines,
+      ...noIdLines,
       ...lines,
       eligible.length
         ? 'Recovery will only timeout channels that are still open and strictly past expiry. No new inference channel will be opened.'
