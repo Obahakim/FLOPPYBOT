@@ -7,7 +7,7 @@ import { Keyring } from '@polkadot/keyring';
 import { u8aToHex } from '@polkadot/util';
 import { cryptoWaitReady, decodeAddress } from '@polkadot/util-crypto';
 import { config } from './config.js';
-import { directOfferEscrowBufferRaw, getFlopMeshTestnetMiners, pickTestnetMiner, TESTNET_DIRECT_MODEL, type PickedTestnetMiner } from './miner-picker.js';
+import { directOfferEscrowBufferRaw, getFlopMeshTestnetMiners, pickTestnetMiner, TESTNET_DIRECT_MODEL, TESTNET_DIRECT_MODELS, type PickedTestnetMiner } from './miner-picker.js';
 import { assertFeeMultiplierWithinLimit, FeeMultiplierSpikeError, MAX_FEE_MULTIPLIER_RAW, probeTestnetRpcEndpoint, selectHealthyTestnetRpc, type HealthyTestnetRpc } from './rpc-pool.js';
 
 const execFileAsync = promisify(execFile);
@@ -169,13 +169,14 @@ type TestnetModelDetails = {
   modelIdentity: TestnetModelIdentity;
 };
 
-async function getTestnetModelDetails(): Promise<TestnetModelDetails> {
+async function getTestnetModelDetails(modelSlug = TESTNET_DIRECT_MODEL): Promise<TestnetModelDetails> {
+  const registryName = modelSlug === 'qwen/qwen3-14b' ? 'Qwen/Qwen3-14B' : 'Qwen/Qwen3-8B';
   const profile = getFlopNetworkProfile('testnet');
   const expectedGenesisHash = profile.expectedGenesisHash;
   if (!expectedGenesisHash) throw new Error('The Testnet profile has no pinned genesis hash.');
   return withTestnetApi(expectedGenesisHash, async (api) => {
-    const model = await new OnChainModelRegistry(api).getModelByName('Qwen/Qwen3-8B');
-    if (!model) throw new Error(`The registered Testnet model ${TESTNET_DIRECT_MODEL} was not found.`);
+    const model = await new OnChainModelRegistry(api).getModelByName(registryName);
+    if (!model) throw new Error(`The registered Testnet model ${modelSlug} was not found.`);
     const modelHash = hexToBytes(model.hash);
     const modelRegistry = api.query.modelRegistry;
     if (!modelRegistry?.models || !modelRegistry.allowedDecodePolicies) {
@@ -183,24 +184,24 @@ async function getTestnetModelDetails(): Promise<TestnetModelDetails> {
     }
     const modelRecord: unknown = (await modelRegistry.models(modelHash)).toJSON();
     if (!isObjectRecord(modelRecord) || modelRecord.status !== 'Verified') {
-      throw new Error(`The registered Testnet model ${TESTNET_DIRECT_MODEL} is unavailable or not verified.`);
+      throw new Error(`The registered Testnet model ${modelSlug} is unavailable or not verified.`);
     }
     if (!Array.isArray(modelRecord.supportedPrecisions) || !modelRecord.supportedPrecisions.includes('BF16')) {
-      throw new Error(`The registered Testnet model ${TESTNET_DIRECT_MODEL} does not support BF16.`);
+      throw new Error(`The registered Testnet model ${modelSlug} does not support BF16.`);
     }
 
     const policies: unknown = (await modelRegistry.allowedDecodePolicies(modelHash)).toJSON();
     if (!Array.isArray(policies) || policies.length !== 1 || typeof policies[0] !== 'string') {
-      throw new Error(`The registered Testnet model ${TESTNET_DIRECT_MODEL} does not have one unambiguous decode policy.`);
+      throw new Error(`The registered Testnet model ${modelSlug} does not have one unambiguous decode policy.`);
     }
     const measuredRoot = await readMeasuredRoot(api, model.hash, 'BF16');
-    if (!measuredRoot) throw new Error(`The registered Testnet model ${TESTNET_DIRECT_MODEL} has no BF16 measured root.`);
+    if (!measuredRoot) throw new Error(`The registered Testnet model ${modelSlug} has no BF16 measured root.`);
 
     return {
       hash: model.hash,
       genesisHash: hexToBytes(expectedGenesisHash),
       modelIdentity: {
-        requestedSlug: TESTNET_DIRECT_MODEL,
+        requestedSlug: modelSlug,
         registryModel: model.name,
         registryVersion: model.version,
         modelHash,
@@ -250,7 +251,7 @@ async function validateTestnetMiner(
   modelDetails: TestnetModelDetails,
   maximumTotalSpendRaw?: bigint,
 ): Promise<FeeQuotedTestnetMiner> {
-  if (miner.model !== TESTNET_DIRECT_MODEL) throw new Error(`Unexpected model ${miner.model}.`);
+  if (!TESTNET_DIRECT_MODELS.includes(miner.model as typeof TESTNET_DIRECT_MODELS[number])) throw new Error(`Unexpected model ${miner.model}.`);
   if (miner.modelHash && miner.modelHash.toLowerCase() !== modelDetails.hash.toLowerCase()) {
     throw new Error('The discovery feed model hash does not match the registered Testnet model.');
   }
@@ -320,7 +321,7 @@ async function getCurrentSignedTestnetOffer(
 }
 
 export async function quoteDirectMinerOpenFee(miner: FeeQuotedTestnetMiner, rpcEndpoint?: string): Promise<bigint> {
-  const modelDetails = await getTestnetModelDetails();
+  const modelDetails = await getTestnetModelDetails(miner.model);
   await assertMinerHasAvailableCapacity(miner.miner, rpcEndpoint);
   const signedOffer = await getCurrentSignedTestnetOffer(miner, modelDetails);
   if (parseOfferBigInt(signedOffer.offer.minEscrow, 'minimum escrow') !== flopAmountToRaw(miner.offerMinimumFlop)) {
@@ -488,38 +489,40 @@ export async function selectTestnetMiner(
 }
 
 export async function selectFlopMeshTestnetMiner(targetFlop = '100'): Promise<FeeQuotedTestnetMiner> {
-  const modelDetails = await getTestnetModelDetails();
   await computeChannel.ready();
   let candidates: PickedTestnetMiner[];
   try {
     candidates = await getFlopMeshTestnetMiners(targetFlop);
   } catch (error) {
     const details = errorMessage(error);
-    if (!/(?:HTTP\s+(?:429|5\d\d)|Could not reach FLOPMesh)/i.test(details)) throw error;
-    try {
-      // Discovery is read-only. If FLOPMesh is unavailable, the official
-      // Testnet picker still goes through the same signed-offer and finalized
-      // readiness validation before the request is offered for confirmation.
-      return await selectTestnetMiner(targetFlop);
-    } catch (fallbackError) {
-      throw new Error(
-        `FLOPMesh discovery failed (${details}); the Testnet picker fallback also failed `
-        + `(${errorMessage(fallbackError)}). No channel was opened.`,
-      );
-    }
+    return selectManualInferenceFallback(targetFlop, `FLOPMesh discovery failed: ${details}`);
   }
   const failures: string[] = [];
   for (const candidate of candidates) {
     try {
+      const modelDetails = await getTestnetModelDetails(candidate.model);
       return await validateTestnetMiner(candidate, modelDetails);
     } catch (error) {
       failures.push(`${candidate.miner}: ${errorMessage(error)}`);
     }
   }
-  throw new Error(
+  return selectManualInferenceFallback(
+    targetFlop,
     `No FLOPMesh-discovered paid Testnet miner passed signed-offer and live-readiness checks `
-    + `within the ${targetFlop} FLOP escrow limit. ${failures.join(' | ')}`,
+    + `within the ${targetFlop} FLOP escrow limit${failures.length ? ` (${failures.join(' | ')})` : ''}`,
   );
+}
+
+async function selectManualInferenceFallback(targetFlop: string, reason: string): Promise<FeeQuotedTestnetMiner> {
+  try {
+    // FLOPMesh's feed may be healthy while publishing a different model than
+    // this bot's configured manual route. Try the Testnet picker in that case
+    // too, then apply the same signed-offer, readiness, balance, and fee checks
+    // before showing the spend confirmation.
+    return await selectTestnetMiner(targetFlop);
+  } catch (error) {
+    throw new Error(`${reason}; the Testnet picker fallback also failed (${errorMessage(error)}). No channel was opened.`);
+  }
 }
 
 function hexToBytes(value: string): Uint8Array {

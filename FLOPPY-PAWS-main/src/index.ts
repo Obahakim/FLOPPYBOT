@@ -12,11 +12,14 @@ import { accountBalance, hasKeystore, networkStatus, quoteDirectMinerOpenFee, re
 import { inferenceStats, recordInferenceFinished, recordInferenceStarted } from './usage.js';
 import { getTodaySchedule, localDateKey, nextLocalMorning, randomPrompt, saveTodaySchedule, type AutoInferenceDay } from './auto-infer-scheduler.js';
 import { FeeMultiplierSpikeError, formatFeeMultiplier, MAX_FEE_MULTIPLIER_RAW, selectTestnetRpcEndpoint } from './rpc-pool.js';
+import { recoverExpiredTestnetChannels, scanExpiredTestnetChannels, type RecoveryRunResult } from './recovery.js';
 
 const bot = new Bot(config.TELEGRAM_BOT_TOKEN);
 const execFileAsync = promisify(execFile);
 let paused = false;
 let busy = false;
+let recoveryBusy = false;
+let pendingRecoveryApproval: { id: string; chatId: number; channelIds: string[]; approvedMultiplierRaw?: string } | undefined;
 let dependencyUpdateRunning = false;
 let dependenciesRequireRestart = false;
 let pendingDependencyUpdate: { id: string; chatId: number } | undefined;
@@ -106,6 +109,7 @@ bot.command('help', async (ctx) => {
     '/faucet stop — stop an approved background faucet retry loop',
     '/balance — show the balance on the selected network',
     '/stats — show inference request counts',
+    '/recover — scan Testnet for expired compute channels; confirm recovery before signing',
     '/pause — disable inference actions',
     '/resume — enable inference actions',
     '/infer <prompt> — request inference through the selected route',
@@ -1258,6 +1262,136 @@ function extractFaucetRetryDelay(cliError: ReturnType<typeof extractCliError>, o
   return match ? Number(match[1]) : 1;
 }
 
+bot.command('recover', async (ctx) => {
+  if (ctx.match.trim() && ctx.match.trim().toLowerCase() !== 'scan') {
+    return ctx.reply('Usage: /recover or /recover scan. Recovery always asks for confirmation before signing.');
+  }
+  await sendRecoveryScan(ctx.chat.id);
+});
+
+async function sendRecoveryScan(chatId: number): Promise<void> {
+  try {
+    const scan = await scanExpiredTestnetChannels();
+    const open = scan.channels.filter(({ state }) => state === 'Open' || state === 'PendingAck');
+    const eligible = open.filter(({ eligible }) => eligible);
+    const lines = open.slice(0, 24).map((channel) => (
+      `${channel.id} · ${channel.state} · expiry ${channel.expiryBlock ?? 'unknown'} · head ${channel.currentBlock} · ${channel.eligibility}`
+    ));
+    if (open.length > lines.length) lines.push(`…and ${open.length - lines.length} more open channel(s).`);
+    const body = [
+      `Testnet recovery scan for ${scan.wallet} at finalized block ${scan.block}.`,
+      `Open channels found on-chain: ${open.length}; expired and eligible: ${eligible.length}.`,
+      ...lines,
+      eligible.length
+        ? 'Recovery will only timeout channels that are still open and strictly past expiry. No new inference channel will be opened.'
+        : 'No channel is currently eligible for recovery. No transaction was submitted.',
+    ].join('\n');
+    if (eligible.length) {
+      const id = randomUUID();
+      pendingRecoveryApproval = { id, chatId, channelIds: eligible.map(({ id: channelId }) => channelId) };
+      await bot.api.sendMessage(chatId, body, {
+        reply_markup: new InlineKeyboard()
+          .text(`Recover ${eligible.length} expired channel(s)`, `recovery:confirm:${id}`)
+          .text('Cancel', `recovery:cancel:${id}`),
+      });
+    } else {
+      await bot.api.sendMessage(chatId, body);
+    }
+  } catch (error) {
+    const detail = message(error);
+    console.error(`Testnet recovery scan failed: ${detail}`);
+    await bot.api.sendMessage(chatId, `Testnet recovery scan failed: ${detail}`);
+  }
+}
+
+function recoveryResultText(result: RecoveryRunResult): string {
+  const rows = result.channels.map((channel) => [
+    `${channel.id}: ${channel.status}`,
+    `state=${channel.state || 'unknown'}`,
+    `expiry=${channel.expiryBlock ?? 'unknown'}`,
+    `head=${channel.currentBlock}`,
+    channel.transactionHash ? `tx=${channel.transactionHash}` : undefined,
+    channel.estimatedFee ? `estimatedFee=${channel.estimatedFee} FLOP` : undefined,
+    channel.updatedFreeFlop ? `free=${channel.updatedFreeFlop} FLOP` : undefined,
+    channel.detail,
+  ].filter(Boolean).join(' · '));
+  return [
+    `Testnet channel recovery for ${result.wallet} at finalized block ${result.block}.`,
+    `Fee ceiling=${result.maxFeeMultiplier}x; protected free-balance reserve=${result.minimumFreeFlop} FLOP.`,
+    ...(rows.length ? rows : ['No requested channels were eligible at the latest finalized state.']),
+  ].join('\n');
+}
+
+async function executeRecovery(chatId: number, channelIds: string[], approvedMultiplierRaw?: string): Promise<void> {
+  if (recoveryBusy || busy) {
+    await bot.api.sendMessage(chatId, 'FLOPPY is handling another paid or recovery transaction. Run /recover again shortly.');
+    return;
+  }
+  recoveryBusy = true;
+  try {
+    const result = await recoverExpiredTestnetChannels(
+      channelIds,
+      approvedMultiplierRaw === undefined ? undefined : BigInt(approvedMultiplierRaw),
+    );
+    await bot.api.sendMessage(chatId, recoveryResultText(result));
+    if (result.feeApproval) {
+      const id = randomUUID();
+      pendingRecoveryApproval = {
+        id,
+        chatId,
+        channelIds: result.feeApproval.remainingChannelIds,
+        approvedMultiplierRaw: result.feeApproval.multiplierRaw,
+      };
+      await bot.api.sendMessage(
+        chatId,
+        `Recovery is paused before signing. Channel ${result.feeApproval.channelId}; fee multiplier ${result.feeApproval.multiplier}; estimated fee ${result.feeApproval.estimatedFee} FLOP. The configured ceiling is ${result.maxFeeMultiplier}x. Proceed at this observed multiplier?`,
+        { reply_markup: new InlineKeyboard().text('Proceed anyway', `recovery-fee:proceed:${id}`).text('Cancel / wait', `recovery-fee:cancel:${id}`) },
+      );
+    }
+  } catch (error) {
+    const detail = message(error);
+    console.error(`Testnet channel recovery failed: ${detail}`);
+    await bot.api.sendMessage(chatId, `Testnet channel recovery failed: ${detail}`);
+  } finally {
+    recoveryBusy = false;
+  }
+}
+
+bot.callbackQuery(/^recovery:(confirm|cancel):(.+)$/, async (ctx) => {
+  const [, action, id] = ctx.match;
+  const pending = pendingRecoveryApproval;
+  if (!pending || pending.id !== id || pending.chatId !== ctx.chat?.id || pending.approvedMultiplierRaw !== undefined) {
+    return ctx.answerCallbackQuery({ text: 'This recovery approval is no longer active.' });
+  }
+  pendingRecoveryApproval = undefined;
+  if (action === 'cancel') {
+    await ctx.answerCallbackQuery({ text: 'Recovery cancelled; no transaction was submitted.' });
+    await ctx.editMessageReplyMarkup();
+    return ctx.reply('Recovery cancelled. No transaction was submitted.');
+  }
+  await ctx.answerCallbackQuery({ text: 'Rechecking finalized channel state and recovery fees.' });
+  await ctx.editMessageReplyMarkup();
+  await executeRecovery(pending.chatId, pending.channelIds);
+});
+
+bot.callbackQuery(/^recovery-fee:(proceed|cancel):(.+)$/, async (ctx) => {
+  const [, action, id] = ctx.match;
+  const pending = pendingRecoveryApproval;
+  if (!pending || pending.id !== id || pending.chatId !== ctx.chat?.id || pending.approvedMultiplierRaw === undefined) {
+    return ctx.answerCallbackQuery({ text: 'This recovery fee approval is no longer active.' });
+  }
+  pendingRecoveryApproval = undefined;
+  if (action === 'cancel') {
+    await ctx.answerCallbackQuery({ text: 'Recovery cancelled; no transaction was submitted.' });
+    await ctx.editMessageReplyMarkup();
+    return ctx.reply('Recovery cancelled. No transaction was submitted.');
+  }
+  const approvedRaw = pending.approvedMultiplierRaw;
+  await ctx.answerCallbackQuery({ text: 'Rechecking fees; higher fees require another approval.' });
+  await ctx.editMessageReplyMarkup();
+  await executeRecovery(pending.chatId, pending.channelIds, approvedRaw);
+});
+
 bot.command('balance', async (ctx) => {
   try {
     if (!(await hasKeystore())) {
@@ -1317,7 +1451,7 @@ bot.command('infer', async (ctx) => {
   if (!prompt) return ctx.reply('Usage: /infer <prompt>');
   if (prompt.length > 1500) return ctx.reply('Prompt is too long (limit: 1,500 characters).');
   if (paused) return ctx.reply('FLOPPY is paused. Use /resume first.');
-  if (busy) return ctx.reply('FLOPPY is handling another request. Try again shortly.');
+  if (busy || recoveryBusy) return ctx.reply('FLOPPY is handling another paid or recovery transaction. Try again shortly.');
 
   if (inferenceRoute === 'paid') {
     if (!(await hasKeystore())) {
@@ -1659,6 +1793,7 @@ await resumeFaucetReconciliation();
 await bot.start({
   onStart: async () => {
     console.log('FLOPPY Telegram bot started (network selected in Telegram).');
+    void sendRecoveryScan(config.TELEGRAM_OWNER_ID);
     const readyFile = process.env.FLOPPY_RESTART_READY_FILE;
     const restartToken = process.env.FLOPPY_RESTART_TOKEN;
     if (!readyFile || !restartToken) return;

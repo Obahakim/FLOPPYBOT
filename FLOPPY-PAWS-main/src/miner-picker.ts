@@ -1,8 +1,9 @@
 const pickerUrl = 'https://live.138-201-203-184.sslip.io/pick';
 const flopMeshLiveUrl = 'https://flopmesh.com/live';
-const flopMeshIndexerUrl = 'https://mailbox.testnet.flop.network';
+const flopMeshIndexerUrl = 'https://flopmesh.com';
 export const directOfferEscrowBufferRaw = 50_000_000_000_000_000n;
 export const TESTNET_DIRECT_MODEL = 'qwen/qwen3-8b';
+export const TESTNET_DIRECT_MODELS = [TESTNET_DIRECT_MODEL, 'qwen/qwen3-14b'] as const;
 
 export type PickedTestnetMiner = {
   miner: string;
@@ -101,7 +102,8 @@ export async function getFlopMeshTestnetMiners(targetFlop = '100'): Promise<Pick
     if (!value || typeof value !== 'object') continue;
     const minerInfo = value as Record<string, unknown>;
     if (
-      minerInfo.model !== TESTNET_DIRECT_MODEL
+      typeof minerInfo.model !== 'string'
+      || !TESTNET_DIRECT_MODELS.includes(minerInfo.model as typeof TESTNET_DIRECT_MODELS[number])
       || minerInfo.ready !== true
       || minerInfo.gasPaused !== false
       || minerInfo.capacity_fits !== true
@@ -132,9 +134,12 @@ export async function getFlopMeshTestnetMiners(targetFlop = '100'): Promise<Pick
 
     candidates.push({
       miner,
-      model: TESTNET_DIRECT_MODEL,
+      model: minerInfo.model as typeof TESTNET_DIRECT_MODELS[number],
       endpoint,
       maxFlop: targetFlop,
+      // FLOPMesh publishes signed offers through its own indexer. The feed
+      // advertises this URL; the Testnet mailbox is a different indexer and
+      // can make live FLOPMesh miners look like they have no offers.
       indexerUrl: flopMeshIndexerUrl,
       source: 'FLOPMesh community feed',
       modelHash,
