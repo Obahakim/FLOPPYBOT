@@ -11,7 +11,7 @@ const schema = z.object({
   FLOP_RPC_URL: optionalUrl,
   FLOP_RPC_FALLBACK_URL: optionalUrl,
   FLOP_RPC_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(120_000).default(120_000),
-  FLOP_RECOVERY_MAX_FEE_MULTIPLIER: z.string().regex(/^(?:0|[1-9]\d*)(?:\.\d+)?$/).default('50'),
+  FLOP_RECOVERY_MAX_FEE_MULTIPLIER: z.string().regex(/^(?:0|[1-9]\d*)(?:\.\d+)?x?$/i).default('50'),
   FLOP_RECOVERY_MIN_FREE_FLOP: z.string().regex(/^(?:0|[1-9]\d*)(?:\.\d+)?$/).default('1'),
   FLOP_MAX_OPEN_CHANNELS: z.coerce.number().int().min(1).max(100).default(3),
   FLOP_KEYSTORE_PATH: optionalText,

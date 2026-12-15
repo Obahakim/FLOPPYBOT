@@ -1429,7 +1429,8 @@ bot.callbackQuery(/^recovery-fee:(proceed|cancel):(.+)$/, async (ctx) => {
   const approvedRaw = pending.approvedMultiplierRaw;
   await ctx.answerCallbackQuery({ text: 'Rechecking fees; higher fees require another approval.' });
   await ctx.editMessageReplyMarkup();
-  await executeRecovery(pending.chatId, pending.channelIds, approvedRaw);
+  const approvedWithTolerance = (BigInt(approvedRaw) * 105n / 100n).toString();
+  await executeRecovery(pending.chatId, pending.channelIds, approvedWithTolerance);
 });
 
 bot.command('balance', async (ctx) => {

@@ -7,6 +7,7 @@ import { cryptoWaitReady, decodeAddress } from '@polkadot/util-crypto';
 import { config } from './config.js';
 import { formatFeeMultiplier, selectHealthyTestnetRpc } from './rpc-pool.js';
 import { FLOPPYBOT_WALLET } from './roles.js';
+import { unsettledInferenceReports } from './usage.js';
 
 const flopScale = 10n ** 18n;
 const explorerPageSize = 100;
@@ -61,8 +62,12 @@ function amountText(raw: bigint): string {
   return fraction ? `${whole}.${fraction}` : whole.toString();
 }
 
+function signedAmountText(raw: bigint): string {
+  return raw < 0n ? `-${amountText(-raw)}` : `+${amountText(raw)}`;
+}
+
 function multiplierRaw(value: string): bigint {
-  return amountRaw(value);
+  return amountRaw(value.trim().replace(/x$/i, ''));
 }
 
 async function loadRecoverySigner() {
@@ -156,6 +161,11 @@ async function explorerWalletChannels(ownerAddress: string): Promise<ExplorerCha
   return channels;
 }
 
+async function locallyKnownUnsettledIds(): Promise<string[]> {
+  const reports = await unsettledInferenceReports();
+  return [...new Set(reports.flatMap(({ channel }) => channel && /^0x[0-9a-f]{64}$/i.test(channel) ? [channel] : []))];
+}
+
 async function ownedChannels(
   api: Awaited<ReturnType<typeof selectHealthyTestnetRpc>>['api'],
   ownerAddress: string,
@@ -163,7 +173,17 @@ async function ownedChannels(
   const { at, block } = await finalizedSnapshot(api);
   const storage = (at.query as any).computeChannel?.channels;
   if (typeof storage !== 'function') throw new Error('This Testnet runtime does not expose compute-channel lookup.');
-  const indexedChannels = await explorerWalletChannels(ownerAddress);
+  const localIds = await locallyKnownUnsettledIds();
+  let explorerChannels: ExplorerChannel[] = [];
+  let explorerFailure: unknown;
+  try { explorerChannels = await explorerWalletChannels(ownerAddress); }
+  catch (error) { explorerFailure = error; }
+  if (explorerFailure && localIds.length === 0) throw explorerFailure;
+  if (explorerFailure) console.warn(`FLOPScan is unavailable; checking ${localIds.length} locally recorded unsettled wallet channel(s) directly on chain.`);
+  const indexedChannels = [
+    ...explorerChannels,
+    ...localIds.map((channelId) => ({ channelId, agent: ownerAddress, status: 'open' })),
+  ].filter((channel, index, all) => all.findIndex((candidate) => candidate.channelId.toLowerCase() === channel.channelId.toLowerCase()) === index);
   const ownerKey = u8aToHex(decodeAddress(ownerAddress)).toLowerCase();
   const channels: RecoveryChannel[] = [];
   for (const indexed of indexedChannels) {
@@ -229,6 +249,7 @@ export async function recoverExpiredTestnetChannels(
     let knownFreeRaw = BigInt(initialAccount.data.free.toString());
     for (let index = 0; index < requestedIds.length; index += 1) {
       const requestedId = requestedIds[index]!;
+      try {
       const option = await (latest.at.query as any).computeChannel.channels(requestedId);
       if (!option.isSome) {
         channels.push({
@@ -346,7 +367,7 @@ export async function recoverExpiredTestnetChannels(
         channels.push({ ...current, state, currentBlock: block.toString(), expiryBlock: expiry.toString(), eligible: true,
           eligibility: 'expired at finalized head', status: 'recovered', recoveryMethod: method,
           transactionHash: recovered.txHash, estimatedFee: amountText(estimatedFeeRaw), updatedFreeFlop: amountText(updatedFree),
-          detail: method === 'timeout' ? `Refund reported: ${amountText(recovered.refunded)} FLOP.` : `Refund reported: ${amountText(recovered.refunded)} FLOP.` });
+          detail: `Refund reported: ${amountText(recovered.refunded)} FLOP; finalized free-balance change ${signedAmountText(updatedFree - freeRaw)} FLOP.` });
         console.log(`Recovery ${method}: channel=${current.id} expiry=${expiry} current=${block} tx=${recovered.txHash} status=recovered free=${amountText(updatedFree)} FLOP`);
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
@@ -358,10 +379,25 @@ export async function recoverExpiredTestnetChannels(
           estimatedFee: amountText(estimatedFeeRaw), updatedFreeFlop: amountText(knownFreeRaw), detail });
         console.error(`Recovery failed: channel=${current.id} expiry=${expiry} current=${block} multiplier=${formatFeeMultiplier(liveMultiplier)} estimatedFee=${amountText(estimatedFeeRaw)} FLOP detail=${detail}`);
       }
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        channels.push({
+          id: requestedId, state: 'Unknown', openedAt: '', currentBlock: 'unknown', escrow: '0', eligible: false,
+          eligibility: 'channel could not be checked at finalized state', status: 'failed',
+          updatedFreeFlop: amountText(knownFreeRaw), detail,
+        });
+        console.error(`Recovery audit failed for channel=${requestedId}; preserving other channel results: ${detail}`);
+      }
     }
-    const after = await finalizedSnapshot(rpc.api);
+    let finalBlock = latest.block;
+    try {
+      finalBlock = (await finalizedSnapshot(rpc.api)).block;
+    } catch (error) {
+      if (channels.length === 0) throw error;
+      console.error(`Could not read a final RPC snapshot; returning ${channels.length} per-channel recovery result(s): ${error instanceof Error ? error.message : String(error)}`);
+    }
     return {
-      wallet: pair.address, block: after.block.toString(), maxFeeMultiplier: config.FLOP_RECOVERY_MAX_FEE_MULTIPLIER,
+      wallet: pair.address, block: finalBlock.toString(), maxFeeMultiplier: config.FLOP_RECOVERY_MAX_FEE_MULTIPLIER,
       minimumFreeFlop: config.FLOP_RECOVERY_MIN_FREE_FLOP, channels,
     };
   } finally {
