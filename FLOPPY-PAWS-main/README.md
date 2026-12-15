@@ -121,7 +121,7 @@ For a production-style compiled launch, run `npm run build` followed by `npm sta
 - `/stats` — show local inference outcomes, including the free/unscored trial count.
 - `/pause` and `/resume` — pause or resume inference actions.
 
-When `FLOP_AUTO_INFER_ENABLED=true`, FLOPPY continuously runs paid Testnet inference around the clock. It selects an offer miner with up to 4 FLOP escrow per inference, requests long, detailed answers (up to 2,500 generated tokens), and starts the next run immediately after a settled or safely failed run. There is no daily spend ceiling. When free balance is too low for the next session, it requests a faucet grant automatically and resumes after a confirmed claim. Fee multipliers above 50x pause for explicit Telegram approval. Unknown inference or faucet outcomes remain quarantined for reconciliation and are never blindly retried; an unknown claim or unavailable faucet may pause automation.
+When `FLOP_AUTO_INFER_ENABLED=true`, FLOPPY schedules paid Testnet inference sessions with up to 4 FLOP escrow per session. The auto worker checks the live fee multiplier before each session and defers it for 15 minutes when it exceeds `FLOP_AUTO_INFER_MAX_FEE_MULTIPLIER` (default 40x). Manual sessions continue to use the existing 50x ceiling and approval flow. When free balance is too low for the next session, it requests a faucet grant automatically and resumes after a confirmed claim. Unknown inference or faucet outcomes remain quarantined for reconciliation and are never blindly retried.
 
 ## Safety and limits
 

@@ -3,11 +3,11 @@ import { resolve } from 'node:path';
 import { computeChannel, getFlopNetworkProfile } from '@flop-labs/sdk';
 import { Keyring } from '@polkadot/keyring';
 import { hexToU8a, u8aToHex } from '@polkadot/util';
-import { cryptoWaitReady, decodeAddress } from '@polkadot/util-crypto';
+import { base58Decode, cryptoWaitReady, decodeAddress, encodeAddress } from '@polkadot/util-crypto';
 import { config } from './config.js';
 import { formatFeeMultiplier, selectHealthyTestnetRpc } from './rpc-pool.js';
-import { FLOPPYBOT_WALLET } from './roles.js';
 import { unsettledInferenceReports } from './usage.js';
+import { inspectAgentIdentity } from './did.js';
 
 const flopScale = 10n ** 18n;
 const explorerPageSize = 100;
@@ -20,6 +20,7 @@ export type RecoveryChannel = {
   expiryBlock?: string;
   currentBlock: string;
   escrow: string;
+  owner?: string;
   eligible: boolean;
   eligibility: string;
 };
@@ -123,6 +124,88 @@ function channelExpiryBlock(channel: any, api: Awaited<ReturnType<typeof selectH
   return undefined;
 }
 
+const ownershipFieldNames = new Set(['agent', 'payer', 'owner', 'depositor', 'funder', 'agentkey', 'session', 'sessionkey', 'sessionpublickey', 'agentpublickey', 'did', 'agentdid']);
+
+function addDidPublicKey(keys: Set<string>, did: string | undefined): void {
+  if (!did?.startsWith('did:key:z')) return;
+  try {
+    const encoded = base58Decode(did.slice('did:key:z'.length));
+    if (encoded.length === 34 && encoded[0] === 0xed && encoded[1] === 0x01) keys.add(u8aToHex(encoded.slice(2)).toLowerCase());
+  } catch { /* Ignore malformed configured DIDs and keep SS58 matching. */ }
+}
+
+function normalizedAccountKeys(value: unknown, depth = 0): string[] {
+  if (depth > 5 || value === null || value === undefined) return [];
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (/^[1-9A-HJ-NP-Za-km-z]{32,50}$/.test(text)) {
+      try { return [u8aToHex(decodeAddress(text)).toLowerCase()]; } catch { return []; }
+    }
+    const hex = text.replace(/^0x/i, '');
+    if (!/^[0-9a-f]+$/i.test(hex)) return [];
+    // MultiAddress::Id is SCALE encoded as variant byte 0 followed by AccountId32.
+    const accountHex = hex.length === 66 && hex.slice(0, 2) === '00' ? hex.slice(2) : hex;
+    return accountHex.length === 64 ? [`0x${accountHex.toLowerCase()}`] : [];
+  }
+  if (typeof value !== 'object') return [];
+  const result: string[] = [];
+  const codec = value as Record<string, unknown> & { toHex?: () => string; toU8a?: () => Uint8Array; toJSON?: () => unknown; toHuman?: () => unknown };
+  try { if (codec.toHex) result.push(...normalizedAccountKeys(codec.toHex(), depth + 1)); } catch { /* Try the other codec views. */ }
+  try { if (codec.toU8a) result.push(...normalizedAccountKeys(u8aToHex(codec.toU8a()), depth + 1)); } catch { /* Try the JSON views. */ }
+  for (const key of ['Id', 'id', 'AccountId32', 'accountId32', 'asId', 'asAccountId32']) {
+    try { if (key in codec) result.push(...normalizedAccountKeys(codec[key], depth + 1)); } catch { /* Ignore absent enum variants. */ }
+  }
+  try { if (codec.toJSON) result.push(...normalizedAccountKeys(codec.toJSON(), depth + 1)); } catch { /* Try the human view. */ }
+  try { if (codec.toHuman) result.push(...normalizedAccountKeys(codec.toHuman(), depth + 1)); } catch { /* Keep collected keys. */ }
+  if (!codec.toJSON && !codec.toHuman) {
+    for (const [key, child] of Object.entries(codec)) {
+      if (ownershipFieldNames.has(key.toLowerCase().replace(/[^a-z0-9]/g, '')) || ['id', 'accountid32'].includes(key.toLowerCase())) {
+        result.push(...normalizedAccountKeys(child, depth + 1));
+      }
+    }
+  }
+  return [...new Set(result)];
+}
+
+async function associatedWalletKeys(ownerAddress: string): Promise<Set<string>> {
+  const keys = new Set(normalizedAccountKeys(ownerAddress));
+  addDidPublicKey(keys, config.FLOP_DID);
+  const didPath = config.FLOP_DID_KEYSTORE_PATH;
+  if (didPath && config.FLOP_KEY_PASSWORD) {
+    try {
+      const identity = await inspectAgentIdentity(resolve(didPath), config.FLOP_KEY_PASSWORD);
+      addDidPublicKey(keys, identity.did);
+    } catch { /* A missing or non-Ed25519 DID does not prevent account-key matching. */ }
+  }
+  return keys;
+}
+
+function channelBelongsToWallet(channel: any, walletKeys: ReadonlySet<string>): boolean {
+  let human: Record<string, unknown> = {};
+  let json: Record<string, unknown> = {};
+  try { human = channel.toHuman?.() ?? {}; } catch { /* Use direct codec fields. */ }
+  try { json = channel.toJSON?.() ?? {}; } catch { /* Use direct codec fields. */ }
+  const fields = new Map<string, unknown>();
+  for (const [key, value] of Object.entries({ ...json, ...human })) fields.set(key.toLowerCase().replace(/[^a-z0-9]/g, ''), value);
+  const propertyNames: Record<string, string> = {
+    agentkey: 'agentKey', sessionkey: 'sessionKey', sessionpublickey: 'sessionPublicKey',
+    agentpublickey: 'agentPublicKey', agentdid: 'agentDid',
+  };
+  for (const name of ownershipFieldNames) {
+    let value: unknown;
+    try { value = channel[propertyNames[name] ?? name]; } catch { /* Runtime codec may omit this field. */ }
+    value ??= fields.get(name);
+    if (normalizedAccountKeys(value).some((key) => walletKeys.has(key))) return true;
+  }
+  return false;
+}
+
+function logChannelOwnershipMismatch(channel: any, channelId: string): void {
+  let human: unknown;
+  try { human = channel.toHuman(); } catch (error) { human = { toHumanError: error instanceof Error ? error.message : String(error) }; }
+  console.warn(`Channel ownership mismatch for ${channelId}: ${JSON.stringify(human)}`);
+}
+
 type ExplorerChannel = { channelId: string; agent: string; status: string; openedBlock?: string; escrow?: string };
 
 async function explorerWalletChannels(ownerAddress: string): Promise<ExplorerChannel[]> {
@@ -188,7 +271,7 @@ async function ownedChannels(
     ...explorerChannels,
     ...localIds.map((channelId) => ({ channelId, agent: ownerAddress, status: 'open' })),
   ].filter((channel, index, all) => all.findIndex((candidate) => candidate.channelId.toLowerCase() === channel.channelId.toLowerCase()) === index);
-  const ownerKey = u8aToHex(decodeAddress(ownerAddress)).toLowerCase();
+  const walletKeys = await associatedWalletKeys(ownerAddress);
   const channels: RecoveryChannel[] = [];
   for (const indexed of indexedChannels) {
     if (!['open', 'pendingack', 'pending_ack', 'pending-ack'].includes(indexed.status.toLowerCase())) continue;
@@ -204,9 +287,12 @@ async function ownedChannels(
     const channel = option.unwrap();
     // Explorer history selects the candidate IDs; finalized chain state is
     // authoritative for wallet ownership, liveness, expiry, and recovery.
-    if (channel.agentKey.toHex().toLowerCase() !== ownerKey) {
+    if (!channelBelongsToWallet(channel, walletKeys)) {
+      logChannelOwnershipMismatch(channel, indexed.channelId);
+      let chainOwner: string | undefined;
+      try { chainOwner = encodeAddress(channel.agentKey.toU8a(), 42); } catch { /* Keep the ownership mismatch visible even if its key cannot be formatted. */ }
       channels.push({
-        id: indexed.channelId, state: 'OwnerMismatch', openedAt: indexed.openedBlock ?? '',
+        id: indexed.channelId, state: 'OwnerMismatch', owner: chainOwner, openedAt: indexed.openedBlock ?? '',
         currentBlock: block.toString(), escrow: indexed.escrow ?? '0', eligible: false,
         eligibility: 'Explorer and finalized on-chain ownership disagree; recovery skipped.',
       });
@@ -243,10 +329,9 @@ export async function scanExpiredTestnetChannels(): Promise<{ wallet: string; bl
   if (!profile.expectedGenesisHash) throw new Error('The Testnet profile has no pinned genesis hash.');
   const rpc = await selectHealthyTestnetRpc();
   try {
-    if (pair.address !== FLOPPYBOT_WALLET) throw new Error(`Configured signer ${pair.address} does not match FLOPPYBOT wallet ${FLOPPYBOT_WALLET}.`);
-    const view = await ownedChannels(rpc.api, FLOPPYBOT_WALLET);
-    const account = await (view.at.query as any).system.account(FLOPPYBOT_WALLET);
-    return { wallet: FLOPPYBOT_WALLET, block: view.block.toString(), freeFlop: amountText(BigInt(account.data.free.toString())), channels: view.channels };
+    const view = await ownedChannels(rpc.api, pair.address);
+    const account = await (view.at.query as any).system.account(pair.address);
+    return { wallet: pair.address, block: view.block.toString(), freeFlop: amountText(BigInt(account.data.free.toString())), channels: view.channels };
   } finally {
     await rpc.disconnect();
   }
@@ -257,11 +342,11 @@ export async function recoverExpiredTestnetChannels(
   approvedMultiplier?: bigint,
 ): Promise<RecoveryRunResult> {
   const pair = await loadRecoverySigner();
-  if (pair.address !== FLOPPYBOT_WALLET) throw new Error(`Configured signer ${pair.address} does not match FLOPPYBOT wallet ${FLOPPYBOT_WALLET}.`);
   const rpc = await selectHealthyTestnetRpc();
   const maxMultiplier = multiplierRaw(config.FLOP_RECOVERY_MAX_FEE_MULTIPLIER);
   const minimumFreeRaw = amountRaw(config.FLOP_RECOVERY_MIN_FREE_FLOP);
   const channels: RecoveryChannelResult[] = [];
+  const walletKeys = await associatedWalletKeys(pair.address);
   try {
     const latest = await finalizedSnapshot(rpc.api);
     const initialAccount = await (latest.at.query as any).system.account(pair.address);
@@ -279,10 +364,10 @@ export async function recoverExpiredTestnetChannels(
         continue;
       }
       const raw = option.unwrap();
-      const ownerKey = u8aToHex(decodeAddress(pair.address)).toLowerCase();
       const openedAt = BigInt(raw.openedAt.toString());
       const expiryBlock = channelExpiryBlock(raw, rpc.api);
-      const isOwned = raw.agentKey.toHex().toLowerCase() === ownerKey;
+      const isOwned = channelBelongsToWallet(raw, walletKeys);
+      if (!isOwned) logChannelOwnershipMismatch(raw, requestedId);
       const current: RecoveryChannel = {
         id: requestedId,
         state: raw.state.type,
@@ -314,8 +399,9 @@ export async function recoverExpiredTestnetChannels(
       const fresh = freshOption.unwrap();
       const state = fresh.state.type;
       const expiry = channelExpiryBlock(fresh, rpc.api);
-      if (fresh.agentKey.toHex().toLowerCase() !== u8aToHex(decodeAddress(pair.address)).toLowerCase()
+      if (!channelBelongsToWallet(fresh, walletKeys)
         || (state !== 'Open' && state !== 'PendingAck') || expiry === undefined || block <= expiry) {
+        if (!channelBelongsToWallet(fresh, walletKeys)) logChannelOwnershipMismatch(fresh, current.id);
         channels.push({
           ...current, state, currentBlock: block.toString(),
           ...(expiry === undefined ? { expiryBlock: undefined } : { expiryBlock: expiry.toString() }),

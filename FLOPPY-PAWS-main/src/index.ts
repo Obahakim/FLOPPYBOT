@@ -13,7 +13,7 @@ import { inferenceStats, recordInferenceFinished, recordInferenceStarted, unsett
 import { getTodaySchedule, localDateKey, nextLocalMorning, randomPrompt, saveTodaySchedule, type AutoInferenceDay } from './auto-infer-scheduler.js';
 import { FeeMultiplierSpikeError, formatFeeMultiplier, MAX_FEE_MULTIPLIER_RAW, selectTestnetRpcEndpoint } from './rpc-pool.js';
 import { recoverExpiredTestnetChannels, scanExpiredTestnetChannels, type RecoveryRunResult } from './recovery.js';
-import { awardWorkerPoints, FLOPPYBOT_WALLET, INFERENCE_ROLE, RECOVERY_ROLE, workerScoreSummary, withWalletTransactionLock } from './roles.js';
+import { awardWorkerPoints, INFERENCE_ROLE, RECOVERY_ROLE, workerScoreSummary, withWalletTransactionLock } from './roles.js';
 
 const bot = new Bot(config.TELEGRAM_BOT_TOKEN);
 const execFileAsync = promisify(execFile);
@@ -62,6 +62,7 @@ let autoInferenceTimer: NodeJS.Timeout | undefined;
 let autoInferenceRunning = false;
 const perAutoInferenceSpendCapFlop = '4';
 const perAutoInferenceSpendCapRaw = 4_000_000_000_000_000_000n;
+const autoInferenceFeeCeilingRaw = flopToRaw(config.FLOP_AUTO_INFER_MAX_FEE_MULTIPLIER.trim().replace(/x$/i, ''));
 const paidFeeSafetyMarginPercent = 25n;
 const paidFeeSafetyMarginDivisor = 100n;
 const paidFeeExtraReserve = 20_000_000_000_000_000n;
@@ -451,7 +452,19 @@ async function runScheduledAutoInference(jobIndex: number, promptOverride?: stri
   let address: string;
   let balance: Awaited<ReturnType<typeof accountBalance>>;
   try {
+    const feeSnapshot = await selectTestnetRpcEndpoint();
+    if (feeSnapshot.feeMultiplierRaw > autoInferenceFeeCeilingRaw) {
+      const deferMs = 15 * 60_000;
+      job.at = new Date(Date.now() + deferMs).toISOString();
+      await saveTodaySchedule(schedule);
+      console.warn(`Scheduled inference deferred: fee multiplier ${formatFeeMultiplier(feeSnapshot.feeMultiplierRaw)} exceeds automatic ceiling ${config.FLOP_AUTO_INFER_MAX_FEE_MULTIPLIER}.`);
+      busy = false;
+      await armAutoInference();
+      return;
+    }
     const onChain = await scanExpiredTestnetChannels();
+    address = await walletAddress();
+    if (address !== onChain.wallet) throw new Error(`Inference signer ${address} does not match recovery signer ${onChain.wallet}.`);
     const openChannels = onChain.channels.filter(({ state }) => state === 'Open' || state === 'PendingAck');
     if (openChannels.length >= config.FLOP_MAX_OPEN_CHANNELS) {
       schedule.stopped = true;
@@ -475,7 +488,6 @@ async function runScheduledAutoInference(jobIndex: number, promptOverride?: stri
       busy = false;
       return;
     }
-    address = await walletAddress();
     balance = await accountBalance(address, 'testnet');
   } catch (error) {
     schedule.stopped = true;
@@ -568,8 +580,8 @@ async function runScheduledAutoInference(jobIndex: number, promptOverride?: stri
     channel = result.channel;
     settleTx = result.settle_tx;
     outcome = settleTx ? 'settled' : 'pending';
-    if (outcome === 'settled') await awardWorkerPoints('settled_inference', INFERENCE_ROLE, `Automated inference settled for ${miner.model}; channel ${channel ?? 'unknown'}.`);
-    else if (channel) await awardWorkerPoints('stuck_channel', INFERENCE_ROLE, `Automated inference remains unsettled: ${channel}.`);
+    if (outcome === 'settled') await awardWorkerPoints(address, 'settled_inference', INFERENCE_ROLE, `Automated inference settled for ${miner.model}; channel ${channel ?? 'unknown'}.`);
+    else if (channel) await awardWorkerPoints(address, 'stuck_channel', INFERENCE_ROLE, `Automated inference remains unsettled: ${channel}.`);
     if (outcome === 'pending') {
       schedule.stopped = true;
       schedule.stoppedReason = 'unresolved';
@@ -577,7 +589,7 @@ async function runScheduledAutoInference(jobIndex: number, promptOverride?: stri
     await notifyAutoInference(`Scheduled paid Testnet inference ${outcome === 'settled' ? 'settled' : 'has an unresolved settlement; no retry will be submitted'} via signed offer.\n${result.reply?.slice(0, 1800) ?? 'No reply text returned.'}\nMiner: ${result.miner ?? miner.miner}${channel ? `\nChannel: ${channel}` : ''}${settleTx ? `\nSettlement: ${settleTx}` : ''}${outcome === 'pending' ? '\nAutomatic inference is stopped for today. Inspect the channel before retrying.' : ''}`);
   } catch (error) {
     failure = message(error);
-    await awardWorkerPoints(/duplicate|already exists/i.test(failure) ? 'duplicate_channel' : 'failed_error', INFERENCE_ROLE, failure);
+    await awardWorkerPoints(address, /duplicate|already exists/i.test(failure) ? 'duplicate_channel' : 'failed_error', INFERENCE_ROLE, failure);
     if (error instanceof FeeMultiplierSpikeError) {
       schedule.spentRaw = (BigInt(schedule.spentRaw) - escrowRaw - feeEstimateRaw).toString();
       job.status = 'pending';
@@ -761,11 +773,12 @@ bot.command('status', async (ctx) => {
 
 bot.command('workers', async (ctx) => {
   try {
-    const [unsettled, scores] = await Promise.all([unsettledInferenceReports(), workerScoreSummary()]);
+    const wallet = await walletAddress();
+    const [unsettled, scores] = await Promise.all([unsettledInferenceReports(), workerScoreSummary(wallet)]);
     const report = unsettled.length
       ? unsettled.map((item) => `• ${item.channel ?? 'channel unknown'} · ${item.status} · model=${item.model} · started=${item.startedAt}${item.error ? ` · ${item.error}` : ''}`).join('\n')
       : 'No unsettled inference sessions.';
-    await ctx.reply(`FLOPPYBOT roles\nRole 1: Inference Worker (${config.FLOP_AUTO_INFER_ENABLED ? 'continuous inference enabled by config' : 'manual inference; automation disabled'})\nRole 2: Recovery Auditor Worker (on-demand /recover, expired-state and gas checks)\nRole 3: Coordinator & Scorer (global transaction lock; max ${config.FLOP_MAX_OPEN_CHANNELS} open channels)\nWallet: ${FLOPPYBOT_WALLET}\n\n${scores}\n\nUnsettled inference reports:\n${report}`);
+    await ctx.reply(`FLOPPYBOT roles\nRole 1: Inference Worker (${config.FLOP_AUTO_INFER_ENABLED ? 'continuous inference enabled by config' : 'manual inference; automation disabled'})\nRole 2: Recovery Auditor Worker (on-demand /recover, expired-state and gas checks)\nRole 3: Coordinator & Scorer (global transaction lock; max ${config.FLOP_MAX_OPEN_CHANNELS} open channels)\nWallet: ${wallet}\n\n${scores}\n\nUnsettled inference reports:\n${report}`);
   } catch (error) { await ctx.reply(`Could not read worker status: ${message(error)}`); }
 });
 
@@ -1308,10 +1321,12 @@ async function sendRecoveryScan(chatId: number): Promise<void> {
       `${channel.id} · ${channel.state} · expiry ${channel.expiryBlock ?? 'unknown'} · head ${channel.currentBlock} · ${channel.eligibility}`
     ));
     const unresolvedWithoutId = reports.filter(({ channel }) => !channel);
-    const reconciledLines = reconciled.filter(({ channel }) => channel && channel.state !== 'Open' && channel.state !== 'PendingAck').slice(0, 8)
+    const reconciledLines = reconciled.filter(({ channel }) => channel && channel.state !== 'Open' && channel.state !== 'PendingAck' && channel.state !== 'OwnerMismatch').slice(0, 8)
       .map(({ report, channel }) => `Reconciled ${report.channel} · model=${report.model} · chain=${channel!.state} · ${channel!.eligibility}`);
     const noIdLines = unresolvedWithoutId.slice(0, 8)
       .map((report) => `No channel ID persisted · session=${report.id} · model=${report.model} · status=${report.status} · started=${report.startedAt}${report.error ? ` · ${report.error}` : ''}`);
+    const ownerMismatchLines = reconciled.filter(({ channel }) => channel?.state === 'OwnerMismatch').slice(0, 8)
+      .map(({ report, channel }) => `Explorer/on-chain owner mismatch · channel=${report.channel} · on-chain owner=${channel!.owner ?? 'could not decode account key'}`);
     if (open.length > lines.length) lines.push(`…and ${open.length - lines.length} more open channel(s).`);
     const body = [
       `Testnet recovery scan for ${scan.wallet} at finalized block ${scan.block}.`,
@@ -1321,11 +1336,12 @@ async function sendRecoveryScan(chatId: number): Promise<void> {
       ...reconciled.filter(({ channel }) => channel?.state === 'Open' || channel?.state === 'PendingAck').slice(0, 8)
         .map(({ report, channel }) => `Reported ${report.channel} · model=${report.model} · session=${report.id} · chain=${channel!.state}, expiry=${channel!.expiryBlock ?? 'unknown'}, head=${channel!.currentBlock}, ${channel!.eligibility}`),
       ...reconciledLines,
+      ...ownerMismatchLines,
       ...noIdLines,
       ...lines,
       eligible.length
         ? 'Recovery will only timeout channels that are still open and strictly past expiry. No new inference channel will be opened.'
-        : 'No channel is currently eligible for recovery. No transaction was submitted.',
+        : `No ownership-verified open channel is currently past expiry. ${reconciled.filter(({ channel }) => channel?.state === 'OwnerMismatch' || channel?.state === 'NotFoundAtRPC').length} explorer candidate(s) failed finalized RPC ownership or existence checks; no recovery transaction was submitted.`,
     ].join('\n');
     if (eligible.length) {
       const id = randomUUID();
@@ -1375,10 +1391,10 @@ async function executeRecovery(chatId: number, channelIds: string[], approvedMul
       approvedMultiplierRaw === undefined ? undefined : BigInt(approvedMultiplierRaw),
     ));
     for (const channel of result.channels.filter(({ status }) => status === 'recovered')) {
-      await awardWorkerPoints('successful_refund', RECOVERY_ROLE, `Recovered ${channel.id} via ${channel.recoveryMethod ?? 'timeout'}.`);
+      await awardWorkerPoints(result.wallet, 'successful_refund', RECOVERY_ROLE, `Recovered ${channel.id} via ${channel.recoveryMethod ?? 'timeout'}.`);
     }
     for (const channel of result.channels.filter(({ status }) => status === 'not_expired')) {
-      await awardWorkerPoints('premature_timeout', RECOVERY_ROLE, `Recovery rejected nonexpired channel ${channel.id}.`);
+      await awardWorkerPoints(result.wallet, 'premature_timeout', RECOVERY_ROLE, `Recovery rejected nonexpired channel ${channel.id}.`);
     }
     await bot.api.sendMessage(chatId, recoveryResultText(result));
     if (result.feeApproval) {
@@ -1397,7 +1413,7 @@ async function executeRecovery(chatId: number, channelIds: string[], approvedMul
     }
   } catch (error) {
     const detail = message(error);
-    await awardWorkerPoints('failed_error', RECOVERY_ROLE, detail);
+    try { await awardWorkerPoints(await walletAddress(), 'failed_error', RECOVERY_ROLE, detail); } catch { /* Preserve the recovery error report if wallet lookup also fails. */ }
     console.error(`Testnet channel recovery failed: ${detail}`);
     await bot.api.sendMessage(chatId, `Testnet channel recovery failed: ${detail}`);
   } finally {
@@ -1510,10 +1526,12 @@ bot.command('infer', async (ctx) => {
     try {
       const miner = await selectFlopMeshTestnetMiner(escrowMaximum);
       const chain = await scanExpiredTestnetChannels();
+      const configuredWallet = await walletAddress();
+      if (configuredWallet !== chain.wallet) throw new Error(`Inference signer ${configuredWallet} does not match recovery signer ${chain.wallet}.`);
       const activeChannels = chain.channels.filter(({ state }) => state === 'Open' || state === 'PendingAck');
       if (activeChannels.length >= config.FLOP_MAX_OPEN_CHANNELS) {
         busy = false;
-        await ctx.reply(`Inference paused by the active channel limit: ${activeChannels.length}/${config.FLOP_MAX_OPEN_CHANNELS} open channels for ${FLOPPYBOT_WALLET}. Resolve or recover an existing channel before opening another.`);
+        await ctx.reply(`Inference paused by the active channel limit: ${activeChannels.length}/${config.FLOP_MAX_OPEN_CHANNELS} open channels for ${chain.wallet}. Resolve or recover an existing channel before opening another.`);
         return;
       }
       const { freeRaw, requiredRaw } = await paidInferenceBalance(miner);
@@ -1709,11 +1727,13 @@ async function runManualPaidInference(
 ): Promise<void> {
 
   let activityId: string | undefined;
+  let scoringWallet: string | undefined;
   let outcome: 'settled' | 'pending' | 'failed' = 'failed';
   let failure: string | undefined;
   let channel: string | undefined;
   let settleTx: string | undefined;
   try {
+    scoringWallet = await walletAddress();
     const feeEstimateRaw = await quoteDirectMinerOpenFee(pending.miner, rpcEndpoint);
     const confirmedFeeRaw = BigInt(pending.miner.estimatedOpenFeeRaw);
     if (feeEstimateRaw > confirmedFeeRaw + paidFeeIncreaseToleranceRaw) {
@@ -1728,9 +1748,10 @@ async function runManualPaidInference(
       return;
     }
     const liveChannels = await scanExpiredTestnetChannels();
+    if (liveChannels.wallet !== scoringWallet) throw new Error(`Inference signer ${scoringWallet} does not match recovery signer ${liveChannels.wallet}.`);
     const openCount = liveChannels.channels.filter(({ state }) => state === 'Open' || state === 'PendingAck').length;
     if (openCount >= config.FLOP_MAX_OPEN_CHANNELS) {
-      await ctx.reply(`Paid inference cancelled before submission: ${openCount}/${config.FLOP_MAX_OPEN_CHANNELS} channels are currently open for ${FLOPPYBOT_WALLET}.`);
+      await ctx.reply(`Paid inference cancelled before submission: ${openCount}/${config.FLOP_MAX_OPEN_CHANNELS} channels are currently open for ${liveChannels.wallet}.`);
       return;
     }
     activityId = await recordInferenceStarted('paid-offer', miner.model);
@@ -1739,8 +1760,8 @@ async function runManualPaidInference(
     channel = result.channel;
     settleTx = result.settle_tx;
     outcome = result.settle_tx ? 'settled' : 'pending';
-    if (outcome === 'settled') await awardWorkerPoints('settled_inference', INFERENCE_ROLE, `Settled model ${miner.model}; channel ${result.channel ?? 'unknown'}.`);
-    else if (result.channel) await awardWorkerPoints('stuck_channel', INFERENCE_ROLE, `Inference channel remains unsettled: ${result.channel}.`);
+    if (outcome === 'settled' && scoringWallet) await awardWorkerPoints(scoringWallet, 'settled_inference', INFERENCE_ROLE, `Settled model ${miner.model}; channel ${result.channel ?? 'unknown'}.`);
+    else if (result.channel && scoringWallet) await awardWorkerPoints(scoringWallet, 'stuck_channel', INFERENCE_ROLE, `Inference channel remains unsettled: ${result.channel}.`);
     const details = [
       result.miner ? `Miner: ${result.miner}` : undefined,
       result.channel ? `Channel: ${result.channel}` : undefined,
@@ -1751,7 +1772,7 @@ async function runManualPaidInference(
   } catch (error) {
     failure = message(error);
     if (!(error instanceof FeeMultiplierSpikeError)) {
-      await awardWorkerPoints(/duplicate|already exists/i.test(failure) ? 'duplicate_channel' : 'failed_error', INFERENCE_ROLE, failure);
+      if (scoringWallet) await awardWorkerPoints(scoringWallet, /duplicate|already exists/i.test(failure) ? 'duplicate_channel' : 'failed_error', INFERENCE_ROLE, failure);
     }
     if (error instanceof FeeMultiplierSpikeError && ctx.chat) {
       pendingFeeOverride = undefined;

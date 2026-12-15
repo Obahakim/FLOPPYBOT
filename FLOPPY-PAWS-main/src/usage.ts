@@ -39,6 +39,21 @@ async function writeActivities(activities: Activity[]): Promise<void> {
   });
 }
 
+async function markStalePreChannelActivitiesFailed(activities: Activity[]): Promise<void> {
+  const staleCutoff = Date.now() - 30 * 60 * 1000;
+  let changed = false;
+  for (const activity of activities) {
+    if ((activity.status !== 'running' && activity.status !== 'pending')
+      || channelIdFromError(activity.error) || /^0x[0-9a-f]{64}$/i.test(activity.channel ?? '')
+      || !Number.isFinite(Date.parse(activity.startedAt)) || Date.parse(activity.startedAt) >= staleCutoff) continue;
+    activity.status = 'failed';
+    activity.finishedAt ??= new Date().toISOString();
+    activity.error = [activity.error, 'Marked failed: no channel ID was recorded within 30 minutes, so no on-chain escrow is known to recover.'].filter(Boolean).join(' ').slice(0, 500);
+    changed = true;
+  }
+  if (changed) await writeActivities(activities);
+}
+
 export async function recordInferenceStarted(route: string, model: string): Promise<string> {
   const activities = await readActivities();
   const id = randomUUID();
@@ -73,6 +88,7 @@ export async function inferenceStats(): Promise<{
   lastStartedAt?: string;
 }> {
   const activities = await readActivities();
+  await markStalePreChannelActivitiesFailed(activities);
   return {
     attempts: activities.length,
     settled: activities.filter(({ status }) => status === 'settled').length,
@@ -85,7 +101,9 @@ export async function inferenceStats(): Promise<{
 }
 
 export async function unsettledInferenceReports(): Promise<Activity[]> {
-  return (await readActivities())
+  const activities = await readActivities();
+  await markStalePreChannelActivitiesFailed(activities);
+  return activities
     .filter((activity) => activity.status === 'pending' || activity.status === 'running')
     .map((activity) => ({ ...activity, channel: activity.channel ?? channelIdFromError(activity.error) }))
     .sort((a, b) => a.startedAt.localeCompare(b.startedAt));

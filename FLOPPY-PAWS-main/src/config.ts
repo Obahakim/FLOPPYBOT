@@ -25,6 +25,7 @@ const schema = z.object({
     z.enum(['free', 'paid']).default('free'),
   ),
   FLOP_AUTO_INFER_ENABLED: z.enum(['true', 'false']).default('false').transform((value) => value === 'true'),
+  FLOP_AUTO_INFER_MAX_FEE_MULTIPLIER: z.string().regex(/^(?:0|[1-9]\d*)(?:\.\d+)?x?$/i).default('40'),
   FLOP_DIRECT_MAX_FLOP: z.string()
     .regex(/^(?:0|[1-9]\d*)(?:\.\d+)?$/)
     .refine((value) => Number(value) > 0 && Number(value) <= 100)
