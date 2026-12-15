@@ -13,6 +13,7 @@ export type PickedTestnetMiner = {
   indexerUrl: string;
   source: string;
   modelHash?: string;
+  settlementCompletionRate?: number;
 };
 
 export async function pickTestnetMiner(targetFlop = '100'): Promise<PickedTestnetMiner> {
@@ -116,6 +117,14 @@ export async function getFlopMeshTestnetMiners(targetFlop = '100'): Promise<Pick
     const miner = typeof minerInfo.miner === 'string' ? minerInfo.miner : '';
     const endpoint = typeof minerInfo.endpoint === 'string' ? minerInfo.endpoint : '';
     const modelHash = typeof minerInfo.modelHash === 'string' ? minerInfo.modelHash : '';
+    const completionRateRaw = minerInfo.settlementCompletionRate ?? minerInfo.settlement_completion_rate
+      ?? minerInfo.settlementRate ?? minerInfo.settlement_rate;
+    const parsedCompletionRate = typeof completionRateRaw === 'number' || typeof completionRateRaw === 'string'
+      ? Number(completionRateRaw)
+      : Number.NaN;
+    const settlementCompletionRate = Number.isFinite(parsedCompletionRate) && parsedCompletionRate >= 0 && parsedCompletionRate <= 100
+      ? (parsedCompletionRate > 1 ? parsedCompletionRate / 100 : parsedCompletionRate)
+      : undefined;
     const minEscrowFlop = typeof minerInfo.minEscrowFlop === 'string' || typeof minerInfo.minEscrowFlop === 'number'
       ? String(minerInfo.minEscrowFlop)
       : '';
@@ -128,6 +137,7 @@ export async function getFlopMeshTestnetMiners(targetFlop = '100'): Promise<Pick
       || minEscrowRaw === undefined
       || minEscrowRaw <= 0n
       || minEscrowRaw + directOfferEscrowBufferRaw > targetRaw
+      || (settlementCompletionRate !== undefined && settlementCompletionRate < 0.8)
     ) {
       continue;
     }
@@ -143,6 +153,7 @@ export async function getFlopMeshTestnetMiners(targetFlop = '100'): Promise<Pick
       indexerUrl: flopMeshIndexerUrl,
       source: 'FLOPMesh community feed',
       modelHash,
+      ...(settlementCompletionRate === undefined ? {} : { settlementCompletionRate }),
     });
   }
 

@@ -78,6 +78,29 @@ export async function recordInferenceFinished(
   await writeActivities(activities);
 }
 
+/** Transition a pending channel exactly once after finalized settlement evidence arrives. */
+export async function recordInferenceSettled(id: string, channel: string, settleTx?: string): Promise<boolean> {
+  const activities = await readActivities();
+  const item = activities.find((activity) => activity.id === id);
+  if (!item || item.status !== 'pending' || item.channel?.toLowerCase() !== channel.toLowerCase()) return false;
+  item.status = 'settled';
+  item.finishedAt = new Date().toISOString();
+  if (settleTx) item.settleTx = settleTx;
+  item.error = undefined;
+  await writeActivities(activities);
+  return true;
+}
+
+export async function recordInferenceStuck(id: string, channel: string): Promise<boolean> {
+  const activities = await readActivities();
+  const item = activities.find((activity) => activity.id === id);
+  if (!item || item.status !== 'pending' || item.channel?.toLowerCase() !== channel.toLowerCase()
+    || item.error?.includes('Stuck channel deduction recorded')) return false;
+  item.error = [item.error, 'Stuck channel deduction recorded after 15 minutes without finalized settlement.'].filter(Boolean).join(' ').slice(0, 500);
+  await writeActivities(activities);
+  return true;
+}
+
 export async function inferenceStats(): Promise<{
   attempts: number;
   settled: number;

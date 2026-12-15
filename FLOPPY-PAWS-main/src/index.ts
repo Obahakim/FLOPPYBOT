@@ -9,11 +9,11 @@ import { config } from './config.js';
 import { discoverTestnetBrokerModels, runTestnetBrokerInference } from './broker.js';
 import { inspectAgentIdentity } from './did.js';
 import { accountBalance, hasKeystore, networkStatus, quoteDirectMinerOpenFee, requestFaucet, runDirectMinerInference, selectFlopMeshTestnetMiner, selectTestnetMiner, walletAddress, type FeeQuotedTestnetMiner, type GatewayNetwork } from './flop.js';
-import { inferenceStats, recordInferenceFinished, recordInferenceStarted, unsettledInferenceReports } from './usage.js';
+import { inferenceStats, recordInferenceFinished, recordInferenceSettled, recordInferenceStarted, recordInferenceStuck, unsettledInferenceReports } from './usage.js';
 import { getTodaySchedule, localDateKey, nextLocalMorning, randomPrompt, saveTodaySchedule, type AutoInferenceDay } from './auto-infer-scheduler.js';
-import { FeeMultiplierSpikeError, formatFeeMultiplier, MAX_FEE_MULTIPLIER_RAW, selectTestnetRpcEndpoint } from './rpc-pool.js';
+import { FeeMultiplierSpikeError, formatFeeMultiplier, MAX_FEE_MULTIPLIER_RAW, selectHealthyTestnetRpc, selectTestnetRpcEndpoint } from './rpc-pool.js';
 import { recoverExpiredTestnetChannels, scanExpiredTestnetChannels, type RecoveryRunResult } from './recovery.js';
-import { awardWorkerPoints, INFERENCE_ROLE, RECOVERY_ROLE, workerScoreSummary, withWalletTransactionLock } from './roles.js';
+import { awardWorkerPoints, awardWorkerPointsOnce, INFERENCE_ROLE, RECOVERY_ROLE, workerScoreSummary, withWalletTransactionLock } from './roles.js';
 
 const bot = new Bot(config.TELEGRAM_BOT_TOKEN);
 const execFileAsync = promisify(execFile);
@@ -22,6 +22,67 @@ let busy = false;
 let recoveryBusy = false;
 let pendingRecoveryApproval: { id: string; chatId: number; channelIds: string[]; approvedMultiplierRaw?: string } | undefined;
 let dependencyUpdateRunning = false;
+
+function startDelayedSettlementReconciliation(activityId: string, channelId: string, wallet: string, model: string): void {
+  const startedAt = Date.now();
+  let lastCheckedBlock: bigint | undefined;
+  const poll = async (): Promise<void> => {
+    if (Date.now() - startedAt >= 15 * 60_000) {
+      await recordInferenceStuck(activityId, channelId);
+      await awardWorkerPointsOnce(wallet, 'stuck_channel', INFERENCE_ROLE, `No finalized settlement was observed within 15 minutes; channel ${channelId} remains unresolved.`, `${activityId}:stuck`);
+      return;
+    }
+    let rpc: Awaited<ReturnType<typeof selectHealthyTestnetRpc>> | undefined;
+    try {
+      rpc = await selectHealthyTestnetRpc();
+      const api = rpc.api;
+      const finalizedHash = await api.rpc.chain.getFinalizedHead();
+      const finalizedBlock = BigInt((await api.rpc.chain.getHeader(finalizedHash)).number.toString());
+      const firstBlock = lastCheckedBlock === undefined
+        ? (finalizedBlock > 30n ? finalizedBlock - 30n : 0n)
+        : finalizedBlock - lastCheckedBlock > 30n
+          ? finalizedBlock - 30n
+        : lastCheckedBlock + 1n;
+      for (let number = firstBlock; number <= finalizedBlock; number += 1n) {
+        const hash = number === finalizedBlock ? finalizedHash : await api.rpc.chain.getBlockHash(number);
+        const events = await (api.query.system as any).events.at(hash);
+        for (const record of events) {
+          const event = record.event;
+          const section = String(event.section ?? '').toLowerCase();
+          const method = String(event.method ?? '').toLowerCase();
+          if (!section.includes('computechannel') || !/(?:settled|settlementfinalized)/.test(method)) continue;
+          const data = Array.from(event.data as Iterable<any>).map((value: any) => {
+            try { return String(value.toHex()).toLowerCase(); } catch { return String(value.toString()).toLowerCase(); }
+          });
+          if (!data.includes(channelId.toLowerCase())) continue;
+          let settleTx: string | undefined;
+          try {
+            const phase = record.phase as any;
+            if (phase.isApplyExtrinsic) {
+              const block = await api.rpc.chain.getBlock(hash);
+              settleTx = block.block.extrinsics[phase.asApplyExtrinsic.toNumber()]?.hash.toHex();
+            }
+          } catch { /* Event evidence is enough even when the transaction hash read fails. */ }
+          const updated = await recordInferenceSettled(activityId, channelId, settleTx);
+          await awardWorkerPointsOnce(wallet, 'settled_inference', INFERENCE_ROLE, `Delayed finalized settlement for ${model}; channel ${channelId}${settleTx ? `; tx ${settleTx}` : ''}.`, `${activityId}:settled`);
+          if (updated) console.info(`Delayed settlement confirmed: wallet=${wallet} channel=${channelId}${settleTx ? ` tx=${settleTx}` : ''}`);
+          return;
+        }
+      }
+      lastCheckedBlock = finalizedBlock;
+    } catch (error) {
+      console.warn(`Delayed settlement check failed for channel=${channelId}; will retry: ${message(error)}`);
+    } finally {
+      await rpc?.disconnect().catch(() => undefined);
+    }
+    if (Date.now() - startedAt < 15 * 60_000) {
+      const timer = setTimeout(() => { void poll(); }, 30_000);
+      timer.unref();
+    }
+  };
+  const timer = setTimeout(() => { void poll(); }, 30_000);
+  timer.unref();
+}
 let dependenciesRequireRestart = false;
 let pendingDependencyUpdate: { id: string; chatId: number } | undefined;
 let pendingBotRestart: { id: string; chatId: number } | undefined;
@@ -446,6 +507,7 @@ async function runScheduledAutoInference(jobIndex: number, promptOverride?: stri
     return;
   }
 
+  const prompt = promptOverride ?? randomPrompt();
   busy = true;
   let miner: FeeQuotedTestnetMiner;
   let escrowRaw: bigint;
@@ -475,7 +537,7 @@ async function runScheduledAutoInference(jobIndex: number, promptOverride?: stri
       busy = false;
       return;
     }
-    miner = await selectTestnetMiner(perAutoInferenceSpendCapFlop, perAutoInferenceSpendCapFlop);
+    miner = await selectTestnetMiner(perAutoInferenceSpendCapFlop, perAutoInferenceSpendCapFlop, prompt);
     escrowRaw = flopToRaw(miner.maxFlop);
     const estimatedFeeRaw = BigInt(miner.estimatedOpenFeeRaw);
     const sessionSpendRaw = escrowRaw + estimatedFeeRaw;
@@ -499,7 +561,6 @@ async function runScheduledAutoInference(jobIndex: number, promptOverride?: stri
     return;
   }
 
-  const prompt = promptOverride ?? randomPrompt();
   const freeRaw = BigInt(balance.free);
   const feeEstimateRaw = BigInt(miner.estimatedOpenFeeRaw);
   const requiredRaw = requiredPaidBalance(escrowRaw, feeEstimateRaw);
@@ -581,7 +642,6 @@ async function runScheduledAutoInference(jobIndex: number, promptOverride?: stri
     settleTx = result.settle_tx;
     outcome = settleTx ? 'settled' : 'pending';
     if (outcome === 'settled') await awardWorkerPoints(address, 'settled_inference', INFERENCE_ROLE, `Automated inference settled for ${miner.model}; channel ${channel ?? 'unknown'}.`);
-    else if (channel) await awardWorkerPoints(address, 'stuck_channel', INFERENCE_ROLE, `Automated inference remains unsettled: ${channel}.`);
     if (outcome === 'pending') {
       schedule.stopped = true;
       schedule.stoppedReason = 'unresolved';
@@ -619,6 +679,7 @@ async function runScheduledAutoInference(jobIndex: number, promptOverride?: stri
     if (activityId) {
       try {
         await recordInferenceFinished(activityId, { status: outcome, channel, settleTx, error: failure });
+        if (outcome === 'pending' && channel) startDelayedSettlementReconciliation(activityId, channel, address, miner.model);
       } catch (error) {
         console.error('Could not persist automatic inference stats:', message(error));
       }
@@ -691,7 +752,7 @@ function paidSpendDescription(miner: FeeQuotedTestnetMiner): string {
   const feeEstimateRaw = BigInt(miner.estimatedOpenFeeRaw);
   const requiredRaw = requiredPaidBalance(flopToRaw(miner.maxFlop), feeEstimateRaw);
   const escrowBufferRaw = flopToRaw(miner.maxFlop) - flopToRaw(miner.offerMinimumFlop);
-  return `Offer minimum: ${miner.offerMinimumFlop} FLOP; selected escrow: ${miner.maxFlop} FLOP (${rawToFlop(escrowBufferRaw)} above minimum). Live network-fee estimate: ${rawToFlop(feeEstimateRaw)} FLOP; balance check includes a 25% fee safety margin and requires ${rawToFlop(requiredRaw)} FLOP free.`;
+  return `Offer minimum: ${miner.offerMinimumFlop} FLOP; selected escrow: ${miner.maxFlop} FLOP (${rawToFlop(escrowBufferRaw)} above minimum). Compute plan: ${miner.model}, ${miner.plannedPromptCharacters} prompt characters, at most ${miner.plannedMaxTokens} completion tokens, ${miner.plannedGn} planned G_n, covering ${rawToFlop(BigInt(miner.plannedWorkRaw))} FLOP at the finalized model price. Live network-fee estimate: ${rawToFlop(feeEstimateRaw)} FLOP; balance check includes a 25% fee safety margin and requires ${rawToFlop(requiredRaw)} FLOP free.`;
 }
 
 bot.command('models', async (ctx) => {
@@ -1524,7 +1585,7 @@ bot.command('infer', async (ctx) => {
     }
     busy = true;
     try {
-      const miner = await selectFlopMeshTestnetMiner(escrowMaximum);
+      const miner = await selectFlopMeshTestnetMiner(escrowMaximum, prompt);
       const chain = await scanExpiredTestnetChannels();
       const configuredWallet = await walletAddress();
       if (configuredWallet !== chain.wallet) throw new Error(`Inference signer ${configuredWallet} does not match recovery signer ${chain.wallet}.`);
@@ -1761,7 +1822,6 @@ async function runManualPaidInference(
     settleTx = result.settle_tx;
     outcome = result.settle_tx ? 'settled' : 'pending';
     if (outcome === 'settled' && scoringWallet) await awardWorkerPoints(scoringWallet, 'settled_inference', INFERENCE_ROLE, `Settled model ${miner.model}; channel ${result.channel ?? 'unknown'}.`);
-    else if (result.channel && scoringWallet) await awardWorkerPoints(scoringWallet, 'stuck_channel', INFERENCE_ROLE, `Inference channel remains unsettled: ${result.channel}.`);
     const details = [
       result.miner ? `Miner: ${result.miner}` : undefined,
       result.channel ? `Channel: ${result.channel}` : undefined,
@@ -1792,6 +1852,7 @@ async function runManualPaidInference(
     if (activityId) {
       try {
         await recordInferenceFinished(activityId, { status: outcome, channel, settleTx, error: failure });
+        if (outcome === 'pending' && channel && scoringWallet) startDelayedSettlementReconciliation(activityId, channel, scoringWallet, pending.miner.model);
       } catch (error) {
         console.error('Could not persist direct inference stats:', message(error));
       }

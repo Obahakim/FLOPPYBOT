@@ -11,6 +11,8 @@ import { directOfferEscrowBufferRaw, getFlopMeshTestnetMiners, pickTestnetMiner,
 import { assertFeeMultiplierWithinLimit, FeeMultiplierSpikeError, MAX_FEE_MULTIPLIER_RAW, probeTestnetRpcEndpoint, selectHealthyTestnetRpc, type HealthyTestnetRpc } from './rpc-pool.js';
 
 const execFileAsync = promisify(execFile);
+const flopScale = 10n ** 18n;
+const spikeEscrowMinimumRaw = 25n * flopScale / 10n;
 export type GatewayNetwork = 'testnet' | 'devnet';
 
 function isRpcConnectionError(error: unknown): boolean {
@@ -244,12 +246,26 @@ type EscrowSelectedTestnetMiner = PickedTestnetMiner & {
 
 export type FeeQuotedTestnetMiner = EscrowSelectedTestnetMiner & {
   estimatedOpenFeeRaw: string;
+  feeMultiplierRaw?: string;
+  offerMaxDurationBlocks?: string;
+  plannedMaxTokens: number;
+  plannedGn: string;
+  plannedWorkRaw: string;
+  plannedPromptCharacters: number;
+  spikeWindow: boolean;
 };
+
+function promptForComputeBudget(prompt: string, spikeWindow: boolean, maxTokens: number): string {
+  if (!spikeWindow) return prompt;
+  const target = Math.max(1, Math.floor(maxTokens * 0.8));
+  return `${prompt}\n\nFor this task, aim for a thorough, complete response of about ${target} tokens when the request supports that much detail. Use concrete explanations and examples where useful; do not stop after a brief summary.`;
+}
 
 async function validateTestnetMiner(
   miner: PickedTestnetMiner,
   modelDetails: TestnetModelDetails,
   maximumTotalSpendRaw?: bigint,
+  prompt = 'Provide a complete and useful response to the request.',
 ): Promise<FeeQuotedTestnetMiner> {
   if (!TESTNET_DIRECT_MODELS.includes(miner.model as typeof TESTNET_DIRECT_MODELS[number])) throw new Error(`Unexpected model ${miner.model}.`);
   if (miner.modelHash && miner.modelHash.toLowerCase() !== modelDetails.hash.toLowerCase()) {
@@ -263,7 +279,7 @@ async function validateTestnetMiner(
   }
   const offerMinimumRaw = parseOfferBigInt(offer.minEscrow, 'minimum escrow');
   const targetEscrowRaw = flopAmountToRaw(miner.maxFlop);
-  const escrowRaw = offerMinimumRaw + directOfferEscrowBufferRaw;
+  let escrowRaw = offerMinimumRaw + directOfferEscrowBufferRaw;
   if (offerMinimumRaw > targetEscrowRaw) {
     throw new Error(`The signed offer minimum ${rawToFlopAmount(offerMinimumRaw)} FLOP exceeds the ${miner.maxFlop} FLOP escrow target.`);
   }
@@ -279,19 +295,125 @@ async function validateTestnetMiner(
     enclaveKey: hexToBytes(offer.enclaveKey),
     modelIdentity: modelDetails.modelIdentity,
   }, fetch, AbortSignal.timeout(25_000), 2);
-  const selectedMiner: EscrowSelectedTestnetMiner = {
+  let selectedMiner: EscrowSelectedTestnetMiner = {
     ...miner,
     maxFlop: rawToFlopAmount(escrowRaw),
     offerMinimumFlop: rawToFlopAmount(offerMinimumRaw),
   };
-  const estimatedOpenFeeRaw = await estimateOfferOpenFee(selectedMiner, modelDetails, offer, signedOffer.minerSignature);
+  let estimatedOpenFeeRaw = await estimateOfferOpenFee(selectedMiner, modelDetails, offer, signedOffer.minerSignature);
+  const liveMultiplierRaw = await readNextFeeMultiplier();
+  const spikeWindow = liveMultiplierRaw > 40n * 10n ** 18n;
+  if (spikeWindow && miner.model !== 'qwen/qwen3-14b') {
+    throw new Error(`Fees are above 40x; automatic spike sessions require qwen/qwen3-14b so the token budget can support the larger escrow. ${miner.model} was skipped before opening.`);
+  }
+  const offerMaxDurationBlocks = parseOfferBigInt(offer.maxDuration, 'maximum duration');
+  if (spikeWindow) {
+    // The opening fee is the only fee quote available before a session exists;
+    // use it as a conservative, live settlement-fee proxy for escrow sizing.
+    const feeBasedFloorRaw = (estimatedOpenFeeRaw * 5n + 1n) / 2n;
+    const escrowFloorRaw = feeBasedFloorRaw > spikeEscrowMinimumRaw ? feeBasedFloorRaw : spikeEscrowMinimumRaw;
+    escrowRaw = escrowRaw > escrowFloorRaw ? escrowRaw : escrowFloorRaw;
+    const targetRaw = flopAmountToRaw(miner.maxFlop);
+    if (escrowRaw > targetRaw) {
+      throw new Error(`Live fees above 40x require at least ${rawToFlopAmount(escrowRaw)} FLOP escrow (2.5x the quoted extrinsic fee), above this request's ${miner.maxFlop} FLOP spend cap. No channel was opened.`);
+    }
+    if (offerMaxDurationBlocks < 7200n) {
+      throw new Error(`Live fees are above 40x, but this miner's signed offer allows only ${offerMaxDurationBlocks} duration blocks; at least 7200 are required for spike-window settlement. No channel was opened.`);
+    }
+    selectedMiner = { ...selectedMiner, maxFlop: rawToFlopAmount(escrowRaw) };
+    estimatedOpenFeeRaw = await estimateOfferOpenFee(selectedMiner, modelDetails, offer, signedOffer.minerSignature);
+  }
+  await assertMinerGasSolvency(miner.miner, estimatedOpenFeeRaw);
   if (maximumTotalSpendRaw !== undefined && escrowRaw + estimatedOpenFeeRaw > maximumTotalSpendRaw) {
     throw new Error(
       `The selected escrow and estimated opening fee total ${rawToFlopAmount(escrowRaw + estimatedOpenFeeRaw)} FLOP, `
       + `above the ${rawToFlopAmount(maximumTotalSpendRaw)} FLOP automatic-inference session limit.`,
     );
   }
-  return { ...selectedMiner, estimatedOpenFeeRaw: estimatedOpenFeeRaw.toString() };
+  const requestedMaxTokens = spikeWindow
+    ? (miner.model === 'qwen/qwen3-14b' ? 2048 : 1536)
+    : 2500;
+  const plannedPrompt = promptForComputeBudget(prompt, spikeWindow, requestedMaxTokens);
+  const computePlan = await assertPlannedComputeCoversEscrow(miner, modelDetails, plannedPrompt, requestedMaxTokens, escrowRaw);
+  return {
+    ...selectedMiner,
+    estimatedOpenFeeRaw: estimatedOpenFeeRaw.toString(),
+    feeMultiplierRaw: liveMultiplierRaw.toString(),
+    offerMaxDurationBlocks: offerMaxDurationBlocks.toString(),
+    plannedMaxTokens: computePlan.maxTokens,
+    plannedGn: computePlan.plannedGn.toString(),
+    plannedWorkRaw: computePlan.payableRaw.toString(),
+    plannedPromptCharacters: plannedPrompt.length,
+    spikeWindow,
+  };
+}
+
+async function assertPlannedComputeCoversEscrow(
+  miner: PickedTestnetMiner,
+  modelDetails: TestnetModelDetails,
+  prompt: string,
+  requestedMaxTokens: number,
+  escrowRaw: bigint,
+): Promise<{ plannedGn: bigint; maxTokens: number; payableRaw: bigint }> {
+  const catalog = await computeChannel.fetchCatalog(miner.endpoint, fetch);
+  const entry = catalog.find((item) => item.id === miner.model);
+  if (!entry) throw new Error(`Miner ${miner.miner} does not publish ${miner.model} in its live model catalog.`);
+  const model = computeChannel.directModelFromCatalog(entry, miner.miner, Date.now());
+  if (u8aToHex(model.identity.modelHash).toLowerCase() !== modelDetails.hash.toLowerCase()) {
+    throw new Error(`Miner ${miner.miner}'s live ${miner.model} catalog identity does not match the verified Testnet registry model.`);
+  }
+  const maxTokens = Math.min(requestedMaxTokens, model.maxOutputTokens);
+  if (maxTokens <= 0) throw new Error(`Miner ${miner.miner} does not support a positive completion-token limit for ${miner.model}.`);
+  const envelope = {
+    // v2 is the longer canonical form, so its byte count safely covers either
+    // the plain or structured request selected by the SDK at runtime.
+    version: 'flop.chat-turn.v2' as const,
+    model: miner.model,
+    messages: [{ role: 'user' as const, content: prompt }],
+    max_tokens: maxTokens,
+  };
+  const plannedGn = computeChannel.worstCaseTurnGn(model.price, model.contextLength, envelope);
+  const profile = getFlopNetworkProfile('testnet');
+  if (!profile.expectedGenesisHash) throw new Error('The Testnet profile has no pinned genesis hash.');
+  const payableRaw = await withTestnetApi(profile.expectedGenesisHash, async (api) => {
+    const hash = await api.rpc.chain.getFinalizedHead();
+    const at = await api.at(hash);
+    const pricePerGn = await computeChannel.readModelPricePerGn(at, modelDetails.hash);
+    const basePerTurn = BigInt((at.consts as any).computeChannel.basePerTurn.toString());
+    return basePerTurn + pricePerGn * plannedGn;
+  });
+  if (payableRaw < escrowRaw) {
+    throw new Error(
+      `Planned ${miner.model} work for this prompt and ${maxTokens} completion tokens covers only ${rawToFlopAmount(payableRaw)} FLOP `
+      + `(${plannedGn} G_n) at the finalized fixed price, below the ${rawToFlopAmount(escrowRaw)} FLOP escrow. `
+      + 'No channel was opened; choose a higher-compute model, increase the bounded completion budget, or lower the escrow.',
+    );
+  }
+  return { plannedGn, maxTokens, payableRaw };
+}
+
+async function readNextFeeMultiplier(): Promise<bigint> {
+  const profile = getFlopNetworkProfile('testnet');
+  if (!profile.expectedGenesisHash) throw new Error('The Testnet profile has no pinned genesis hash.');
+  return withTestnetApi(profile.expectedGenesisHash, async (api) => {
+    const query = (api.query as any).transactionPayment?.nextFeeMultiplier;
+    if (typeof query !== 'function') throw new Error('Testnet RPC does not expose the live transaction fee multiplier. Paid inference is paused before channel opening.');
+    const value = await query();
+    return BigInt(value.toString());
+  });
+}
+
+async function assertMinerGasSolvency(miner: string, estimatedFeeRaw: bigint): Promise<void> {
+  const profile = getFlopNetworkProfile('testnet');
+  if (!profile.expectedGenesisHash) throw new Error('The Testnet profile has no pinned genesis hash.');
+  await withTestnetApi(profile.expectedGenesisHash, async (api) => {
+    const account = await (api.query as any).system.account(miner);
+    const freeRaw = BigInt(account.data.free.toString());
+    const requiredRaw = estimatedFeeRaw * 2n > 5n * 10n ** 17n ? estimatedFeeRaw * 2n : 5n * 10n ** 17n;
+    if (freeRaw < requiredRaw) {
+      throw new Error(`Miner ${miner} has only ${rawToFlopAmount(freeRaw)} free FLOP for gas; at least ${rawToFlopAmount(requiredRaw)} is required before opening. Choose a more solvent miner.`);
+    }
+  });
 }
 
 async function getCurrentSignedTestnetOffer(
@@ -450,6 +572,7 @@ function rawToFlopAmount(raw: bigint): string {
 export async function selectTestnetMiner(
   targetFlop = '100',
   maximumTotalSpendFlop?: string,
+  prompt = 'Provide a complete and useful response to the request.',
 ): Promise<FeeQuotedTestnetMiner> {
   const modelDetails = await getTestnetModelDetails();
   await computeChannel.ready();
@@ -464,7 +587,7 @@ export async function selectTestnetMiner(
   try {
     const candidate = await pickTestnetMiner(targetFlop);
     try {
-      return await validateTestnetMiner(candidate, modelDetails, maximumTotalSpendRaw);
+      return await validateTestnetMiner(candidate, modelDetails, maximumTotalSpendRaw, prompt);
     } catch (error) {
       failures.push(`${candidate.source} candidate ${candidate.miner}: ${errorMessage(error)}`);
     }
@@ -476,7 +599,7 @@ export async function selectTestnetMiner(
     const candidates = await getFlopMeshTestnetMiners(targetFlop);
     for (const candidate of candidates) {
       try {
-        return await validateTestnetMiner(candidate, modelDetails, maximumTotalSpendRaw);
+        return await validateTestnetMiner(candidate, modelDetails, maximumTotalSpendRaw, prompt);
       } catch (error) {
         failures.push(`${candidate.source} candidate ${candidate.miner}: ${errorMessage(error)}`);
       }
@@ -488,38 +611,39 @@ export async function selectTestnetMiner(
   throw new Error(`No paid Testnet miner passed signed-offer and live-readiness checks. ${failures.join(' | ')}`);
 }
 
-export async function selectFlopMeshTestnetMiner(targetFlop = '100'): Promise<FeeQuotedTestnetMiner> {
+export async function selectFlopMeshTestnetMiner(targetFlop = '100', prompt = 'Provide a complete and useful response to the request.'): Promise<FeeQuotedTestnetMiner> {
   await computeChannel.ready();
   let candidates: PickedTestnetMiner[];
   try {
     candidates = await getFlopMeshTestnetMiners(targetFlop);
   } catch (error) {
     const details = errorMessage(error);
-    return selectManualInferenceFallback(targetFlop, `FLOPMesh discovery failed: ${details}`);
+    return selectManualInferenceFallback(targetFlop, prompt, `FLOPMesh discovery failed: ${details}`);
   }
   const failures: string[] = [];
   for (const candidate of candidates) {
     try {
       const modelDetails = await getTestnetModelDetails(candidate.model);
-      return await validateTestnetMiner(candidate, modelDetails);
+      return await validateTestnetMiner(candidate, modelDetails, undefined, prompt);
     } catch (error) {
       failures.push(`${candidate.miner}: ${errorMessage(error)}`);
     }
   }
   return selectManualInferenceFallback(
     targetFlop,
+    prompt,
     `No FLOPMesh-discovered paid Testnet miner passed signed-offer and live-readiness checks `
     + `within the ${targetFlop} FLOP escrow limit${failures.length ? ` (${failures.join(' | ')})` : ''}`,
   );
 }
 
-async function selectManualInferenceFallback(targetFlop: string, reason: string): Promise<FeeQuotedTestnetMiner> {
+async function selectManualInferenceFallback(targetFlop: string, prompt: string, reason: string): Promise<FeeQuotedTestnetMiner> {
   try {
     // FLOPMesh's feed may be healthy while publishing a different model than
     // this bot's configured manual route. Try the Testnet picker in that case
     // too, then apply the same signed-offer, readiness, balance, and fee checks
     // before showing the spend confirmation.
-    return await selectTestnetMiner(targetFlop);
+    return await selectTestnetMiner(targetFlop, undefined, prompt);
   } catch (error) {
     throw new Error(`${reason}; the Testnet picker fallback also failed (${errorMessage(error)}). No channel was opened.`);
   }
@@ -618,7 +742,7 @@ export type DirectMinerResult = {
 
 export async function runDirectMinerInference(
   prompt: string,
-  miner: PickedTestnetMiner,
+  miner: FeeQuotedTestnetMiner,
   rpcEndpoint?: string,
   feeOverrideMultiplierRaw?: bigint,
 ): Promise<DirectMinerResult> {
@@ -628,6 +752,9 @@ export async function runDirectMinerInference(
   let client: FlopClient | undefined;
   try {
     if (feeOverrideMultiplierRaw === undefined) assertFeeMultiplierWithinLimit(selection);
+    if (selection.feeMultiplierRaw > 40n * 10n ** 18n && !miner.spikeWindow) {
+      throw new Error('Fees crossed 40x after this request was compute-sized. No channel was opened; send /infer again so model, prompt length, output tokens and escrow can be reviewed together.');
+    }
     const excluded = new Set<string>();
     for (let attempt = 0; ; attempt += 1) {
       try {
@@ -656,6 +783,18 @@ export async function runDirectMinerInference(
     const pair = keyring.addFromJson(stored as unknown as Parameters<typeof keyring.addFromJson>[0]);
     pair.decodePkcs8(config.FLOP_KEY_PASSWORD);
     client = FlopClient.fromApi(selection.api, pair);
+    const modelDetails = await getTestnetModelDetails(miner.model);
+    const escrowRaw = flopAmountToRaw(miner.maxFlop);
+    const sessionPrompt = promptForComputeBudget(prompt, miner.spikeWindow, miner.plannedMaxTokens);
+    const computePlan = await assertPlannedComputeCoversEscrow(miner, modelDetails, sessionPrompt, miner.plannedMaxTokens, escrowRaw);
+    if (computePlan.maxTokens !== miner.plannedMaxTokens) {
+      throw new Error('The live model catalog changed its output-token cap after confirmation. No channel was opened; send /infer again to review the updated compute plan.');
+    }
+    const offerMaxDurationBlocks = BigInt(miner.offerMaxDurationBlocks ?? '0');
+    const blockMs = BigInt((selection.api.consts as any).babe.expectedBlockTime.toString());
+    const spikeDurationSeconds = offerMaxDurationBlocks >= 7200n && blockMs > 0n
+      ? Number((7200n * blockMs + 999n) / 1000n)
+      : undefined;
     let result;
     try {
       result = await runDirectSession({
@@ -663,9 +802,45 @@ export async function runDirectMinerInference(
         signer: client.signer,
         miner: miner.miner,
         model: miner.model,
-        prompt,
+        prompt: sessionPrompt,
         maxFlop: flopAmountToRaw(miner.maxFlop),
-        maxTokens: 2500,
+        maxTokens: miner.plannedMaxTokens,
+        ...(spikeDurationSeconds !== undefined
+          ? { maxDurationSeconds: spikeDurationSeconds }
+          : {}),
+        beforeOpen: async (method, args) => {
+          const call = (client!.api.tx as any).computeChannel?.[method];
+          if (typeof call !== 'function') throw new Error(`Cannot quote ${method} immediately before opening the paid channel.`);
+          const [fee, multiplierCodec] = await Promise.all([
+            call(...args).paymentInfo(client!.signer.address),
+            (client!.api.query as any).transactionPayment.nextFeeMultiplier(),
+          ]);
+          const liveMultiplierRaw = BigInt(multiplierCodec.toString());
+          if (liveMultiplierRaw > 40n * 10n ** 18n) {
+            const estimatedSettlementFeeRaw = BigInt(fee.partialFee.toString());
+            const feeBasedFloorRaw = (estimatedSettlementFeeRaw * 5n + 1n) / 2n;
+            const escrowFloorRaw = feeBasedFloorRaw > spikeEscrowMinimumRaw ? feeBasedFloorRaw : spikeEscrowMinimumRaw;
+            if (flopAmountToRaw(miner.maxFlop) < escrowFloorRaw) {
+              throw new Error(`Fees rose above 40x immediately before opening; escrow ${miner.maxFlop} FLOP is below the required ${rawToFlopAmount(escrowFloorRaw)} FLOP floor. No channel was opened; review the higher spend before retrying.`);
+            }
+            if (BigInt(miner.offerMaxDurationBlocks ?? '0') < 7200n) {
+              throw new Error('Fees rose above 40x immediately before opening, but this signed miner offer does not allow the 7200-block duration required for a spike window. No channel was opened.');
+            }
+            if (miner.model !== 'qwen/qwen3-14b') {
+              throw new Error(`Fees rose above 40x immediately before opening; ${miner.model} does not meet the qwen/qwen3-14b spike-window model policy. No channel was opened.`);
+            }
+            if (!miner.spikeWindow) {
+              throw new Error('Fees crossed 40x after this request was compute-sized. No channel was opened; send /infer again to review the spike-window compute plan.');
+            }
+          }
+          const finalizedHash = await client!.api.rpc.chain.getFinalizedHead();
+          const at = await client!.api.at(finalizedHash);
+          const pricePerGn = await computeChannel.readModelPricePerGn(at, modelDetails.hash);
+          const basePerTurn = BigInt((at.consts as any).computeChannel.basePerTurn.toString());
+          if (basePerTurn + pricePerGn * computePlan.plannedGn < escrowRaw) {
+            throw new Error('The finalized model price changed after the compute preflight; planned prompt and token work no longer cover escrow. No channel was opened.');
+          }
+        },
         via: 'offer',
         endpoint: miner.endpoint,
         indexerUrl: miner.indexerUrl,
