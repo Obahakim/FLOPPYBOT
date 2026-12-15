@@ -2,13 +2,14 @@ import 'dotenv/config';
 import { z } from 'zod';
 
 const optionalText = z.preprocess((value) => value === '' ? undefined : value, z.string().min(1).optional());
+const optionalUrl = z.preprocess((value) => value === '' ? undefined : value, z.string().url().optional());
 
 const schema = z.object({
   TELEGRAM_BOT_TOKEN: z.string().min(1),
   TELEGRAM_OWNER_ID: z.coerce.number().int().positive(),
   FLOP_CLI_ENTRY: z.string().default('node_modules/@flop-labs/cli/dist/cli.js'),
-  FLOP_RPC_URL: z.string().url().default('wss://testnet.flop.network'),
-  FLOP_RPC_FALLBACK_URL: z.string().url().default('wss://testnet.flop.network'),
+  FLOP_RPC_URL: optionalUrl,
+  FLOP_RPC_FALLBACK_URL: optionalUrl,
   FLOP_RPC_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(120_000).default(120_000),
   FLOP_KEYSTORE_PATH: optionalText,
   FLOP_DID_KEYSTORE_PATH: optionalText,

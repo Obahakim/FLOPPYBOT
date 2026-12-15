@@ -89,7 +89,7 @@ export function randomPrompt(): string {
     'Explain why compression can reduce file size, using a simple example.',
     'Describe one historical invention that changed how people communicate.',
   ];
-  return prompts[randomInt(prompts.length)]!;
+  return `${prompts[randomInt(prompts.length)]} Give a thorough, useful answer with clear sections, concrete examples, and practical detail. Aim to use the available response budget while staying focused and accurate.`;
 }
 
 function createJobs(date: string): AutoInferenceJob[] {

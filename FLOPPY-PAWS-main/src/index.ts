@@ -1,4 +1,4 @@
-import { Bot, InlineKeyboard } from 'grammy';
+import { Bot, InlineKeyboard, type Context } from 'grammy';
 import { randomUUID } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
@@ -11,6 +11,7 @@ import { inspectAgentIdentity } from './did.js';
 import { accountBalance, hasKeystore, networkStatus, quoteDirectMinerOpenFee, requestFaucet, runDirectMinerInference, selectFlopMeshTestnetMiner, selectTestnetMiner, walletAddress, type FeeQuotedTestnetMiner, type GatewayNetwork } from './flop.js';
 import { inferenceStats, recordInferenceFinished, recordInferenceStarted } from './usage.js';
 import { getTodaySchedule, localDateKey, nextLocalMorning, randomPrompt, saveTodaySchedule, type AutoInferenceDay } from './auto-infer-scheduler.js';
+import { FeeMultiplierSpikeError, formatFeeMultiplier, MAX_FEE_MULTIPLIER_RAW, selectTestnetRpcEndpoint } from './rpc-pool.js';
 
 const bot = new Bot(config.TELEGRAM_BOT_TOKEN);
 const execFileAsync = promisify(execFile);
@@ -43,12 +44,20 @@ let pendingFaucetRetry: PendingFaucetRetry | undefined;
 let inferenceNetwork: GatewayNetwork = 'testnet';
 let inferenceRoute: 'free' | 'paid' = config.FLOP_INFERENCE_ROUTE;
 let pendingDirectRequest: { id: string; prompt: string; miner: FeeQuotedTestnetMiner } | undefined;
+type PendingFeeOverride =
+  | { id: string; kind: 'direct'; chatId: number; request: NonNullable<typeof pendingDirectRequest>; endpoint: string; multiplierRaw: string }
+  | { id: string; kind: 'faucet'; chatId: number; address: string; nonce: string; network: GatewayNetwork; endpoint: string; multiplierRaw: string; retry?: PendingFaucetRetry; autoResume?: { jobIndex: number; prompt: string } }
+  | { id: string; kind: 'auto'; chatId: number; jobIndex: number; prompt: string; endpoint: string; multiplierRaw: string };
+type NewFeeOverride =
+  | { id?: string; kind: 'direct'; chatId: number; request: NonNullable<typeof pendingDirectRequest>; endpoint: string; multiplierRaw: string }
+  | { id?: string; kind: 'faucet'; chatId: number; address: string; nonce: string; network: GatewayNetwork; endpoint: string; multiplierRaw: string; retry?: PendingFaucetRetry; autoResume?: { jobIndex: number; prompt: string } }
+  | { id?: string; kind: 'auto'; chatId: number; jobIndex: number; prompt: string; endpoint: string; multiplierRaw: string };
+let pendingFeeOverride: PendingFeeOverride | undefined;
 let setupComplete = false;
 let autoInferenceTimer: NodeJS.Timeout | undefined;
 let autoInferenceRunning = false;
-const dailyAutoSpendCapRaw = 10_000_000_000_000_000_000n;
-const perAutoInferenceSpendCapFlop = '2';
-const perAutoInferenceSpendCapRaw = 2_000_000_000_000_000_000n;
+const perAutoInferenceSpendCapFlop = '4';
+const perAutoInferenceSpendCapRaw = 4_000_000_000_000_000_000n;
 const paidFeeSafetyMarginPercent = 25n;
 const paidFeeSafetyMarginDivisor = 100n;
 const paidFeeExtraReserve = 20_000_000_000_000_000n;
@@ -334,7 +343,7 @@ function autoInferenceEligible(): boolean {
 
 async function armAutoInference(announce = false): Promise<void> {
   clearAutoInferenceTimer();
-  if (!autoInferenceEligible() || autoInferenceRunning) return;
+  if (!autoInferenceEligible() || autoInferenceRunning || pendingFeeOverride) return;
 
   let schedule: AutoInferenceDay;
   try {
@@ -375,9 +384,9 @@ async function armAutoInference(announce = false): Promise<void> {
 
   const nextJobIndex = schedule.jobs.findIndex((job) => job.status === 'pending');
   if (nextJobIndex < 0) {
-    if (announce) await notifyAutoInference('No automatic inference slots remain today. A new 3–5 run schedule will start tomorrow between 08:00 and 22:00 local time.');
-    const nextRun = nextLocalMorning();
-    autoInferenceTimer = setTimeout(() => { void armAutoInference(); }, Math.max(1000, nextRun.getTime() - Date.now()));
+    schedule.jobs.push({ at: new Date(Date.now() + 1000).toISOString(), status: 'pending' });
+    await saveTodaySchedule(schedule);
+    autoInferenceTimer = setTimeout(() => { void runScheduledAutoInference(schedule.jobs.length - 1); }, 1000);
     autoInferenceTimer.unref();
     return;
   }
@@ -385,7 +394,7 @@ async function armAutoInference(announce = false): Promise<void> {
   if (announce) {
     const times = schedule.jobs.filter((job) => job.status === 'pending')
       .map((job) => new Date(job.at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }));
-    await notifyAutoInference(`Daily automatic Testnet wallet inference is enabled. ${times.length} random run(s) remain today at ${times.join(', ')} local time. Each run is capped at ${perAutoInferenceSpendCapFlop} FLOP including estimated fees; daily cap is 10 FLOP including estimated fees.`);
+    await notifyAutoInference(`Continuous automatic Testnet inference is enabled. ${times.length} run(s) remain in today's queue; each inference uses up to ${perAutoInferenceSpendCapFlop} FLOP escrow plus network fees. There is no daily spend cap.`);
   }
 
   const delay = Date.parse(schedule.jobs[nextJobIndex]!.at) - Date.now();
@@ -393,7 +402,7 @@ async function armAutoInference(announce = false): Promise<void> {
   autoInferenceTimer.unref();
 }
 
-async function runScheduledAutoInference(jobIndex: number): Promise<void> {
+async function runScheduledAutoInference(jobIndex: number, promptOverride?: string, feeOverrideRaw?: bigint): Promise<void> {
   autoInferenceTimer = undefined;
   if (!autoInferenceEligible() || busy || faucetBusy || pendingDirectRequest || pendingFaucetId || pendingFaucetRetry) {
     if (autoInferenceEligible()) {
@@ -449,15 +458,6 @@ async function runScheduledAutoInference(jobIndex: number): Promise<void> {
       busy = false;
       return;
     }
-    if (BigInt(schedule.spentRaw) + sessionSpendRaw > dailyAutoSpendCapRaw) {
-      schedule.stopped = true;
-      schedule.stoppedReason = 'daily_cap';
-      job.status = 'skipped';
-      await saveTodaySchedule(schedule);
-      await notifyAutoInference(`Automatic inference stopped for today: selected escrow plus the estimated network fee exceeds the remaining 10 FLOP daily all-in budget.`);
-      busy = false;
-      return;
-    }
     address = await walletAddress();
     balance = await accountBalance(address, 'testnet');
   } catch (error) {
@@ -470,16 +470,59 @@ async function runScheduledAutoInference(jobIndex: number): Promise<void> {
     return;
   }
 
+  const prompt = promptOverride ?? randomPrompt();
   const freeRaw = BigInt(balance.free);
   const feeEstimateRaw = BigInt(miner.estimatedOpenFeeRaw);
   const requiredRaw = requiredPaidBalance(escrowRaw, feeEstimateRaw);
   if (freeRaw < requiredRaw) {
-    schedule.stopped = true;
-    schedule.stoppedReason = 'low_balance';
-    job.status = 'skipped';
-    await saveTodaySchedule(schedule);
-    await notifyAutoInference(`Automatic inference stopped for today: wallet free balance is ${rawToFlop(freeRaw)} FLOP; this session needs ${miner.maxFlop} FLOP escrow plus a live network-fee estimate of ${rawToFlop(feeEstimateRaw)} FLOP and a 25% safety margin. Fund the wallet, then use /resume to continue remaining slots.`);
     busy = false;
+    const claimNonce = Date.now().toString();
+    faucetBusy = true;
+    try {
+      await notifyAutoInference(`Wallet balance is low (${rawToFlop(freeRaw)} FLOP). Automatically requesting a fresh Testnet faucet grant before continuing inference.`);
+      const result = await requestFaucet(address, 'testnet', claimNonce);
+      if (result.finalized !== true) {
+        schedule.stopped = true;
+        schedule.stoppedReason = 'unresolved';
+        job.status = 'skipped';
+        await saveTodaySchedule(schedule);
+        await queueFaucetReconciliation(config.TELEGRAM_OWNER_ID, address, result.nonce?.toString() ?? claimNonce, 'testnet', 'Faucet response was not finalized.', 'unknown');
+        faucetBusy = false;
+        return;
+      }
+      await notifyAutoInference(`Automatic faucet claim completed. ${faucetResultMessage(result)} Continuing the queued inference shortly.`);
+      const retrySchedule = await getTodaySchedule();
+      const retryJob = retrySchedule.jobs[jobIndex];
+      if (retryJob?.status === 'pending') retryJob.at = new Date(Date.now() + 1000).toISOString();
+      await saveTodaySchedule(retrySchedule);
+      autoInferenceTimer = setTimeout(() => { void runScheduledAutoInference(jobIndex, promptOverride); }, 1000);
+      autoInferenceTimer.unref();
+      faucetBusy = false;
+    } catch (error) {
+      if (error instanceof FeeMultiplierSpikeError && config.TELEGRAM_OWNER_ID) {
+        await askFeeMultiplierOverride({ chat: { id: config.TELEGRAM_OWNER_ID } } as Context, {
+          kind: 'faucet', chatId: config.TELEGRAM_OWNER_ID, address, nonce: claimNonce, network: 'testnet',
+          endpoint: error.endpoint, multiplierRaw: error.multiplierRaw.toString(), autoResume: { jobIndex, prompt },
+        });
+        return;
+      }
+      faucetBusy = false;
+      const output = errorOutput(error);
+      const nonce = extractFaucetNonce(output) ?? claimNonce;
+      if (/FAUCET_OUTCOME_UNKNOWN|outcome unknown|processing/i.test(output) && config.TELEGRAM_OWNER_ID) {
+        schedule.stopped = true;
+        schedule.stoppedReason = 'unresolved';
+        job.status = 'skipped';
+        await saveTodaySchedule(schedule);
+        await queueFaucetReconciliation(config.TELEGRAM_OWNER_ID, address, nonce, 'testnet', message(error), 'unknown');
+      } else {
+        schedule.stopped = true;
+        schedule.stoppedReason = 'low_balance';
+        job.status = 'skipped';
+        await saveTodaySchedule(schedule);
+        await notifyAutoInference(`Automatic faucet claim failed; inference is paused until the faucet result is checked or funds arrive. ${message(error)}`);
+      }
+    }
     return;
   }
 
@@ -500,11 +543,11 @@ async function runScheduledAutoInference(jobIndex: number): Promise<void> {
   let failure: string | undefined;
   let channel: string | undefined;
   let settleTx: string | undefined;
-  const prompt = randomPrompt();
+  let preservePendingJob = false;
   try {
     activityId = await recordInferenceStarted('paid-offer-auto', miner.model);
     await notifyAutoInference(`Scheduled paid Testnet inference starting via signed offer. Selected miner: ${miner.miner} via ${miner.source}. Escrow: ${miner.maxFlop} FLOP plus fees. Prompt: ${prompt}`);
-    const result = await runDirectMinerInference(prompt, miner);
+    const result = await runDirectMinerInference(prompt, miner, undefined, feeOverrideRaw);
     channel = result.channel;
     settleTx = result.settle_tx;
     outcome = settleTx ? 'settled' : 'pending';
@@ -515,6 +558,19 @@ async function runScheduledAutoInference(jobIndex: number): Promise<void> {
     await notifyAutoInference(`Scheduled paid Testnet inference ${outcome === 'settled' ? 'settled' : 'has an unresolved settlement; no retry will be submitted'} via signed offer.\n${result.reply?.slice(0, 1800) ?? 'No reply text returned.'}\nMiner: ${result.miner ?? miner.miner}${channel ? `\nChannel: ${channel}` : ''}${settleTx ? `\nSettlement: ${settleTx}` : ''}${outcome === 'pending' ? '\nAutomatic inference is stopped for today. Inspect the channel before retrying.' : ''}`);
   } catch (error) {
     failure = message(error);
+    if (error instanceof FeeMultiplierSpikeError) {
+      schedule.spentRaw = (BigInt(schedule.spentRaw) - escrowRaw - feeEstimateRaw).toString();
+      job.status = 'pending';
+      preservePendingJob = true;
+      await saveTodaySchedule(schedule);
+      if (config.TELEGRAM_OWNER_ID) {
+        await askFeeMultiplierOverride({ chat: { id: config.TELEGRAM_OWNER_ID } } as Context, {
+          kind: 'auto', chatId: config.TELEGRAM_OWNER_ID, jobIndex, prompt,
+          endpoint: error.endpoint, multiplierRaw: error.multiplierRaw.toString(),
+        });
+      }
+      return;
+    }
     if (/\bchannel\b\s*:?\s*0x[0-9a-f]{16,}/i.test(failure) || /outcome (?:is )?unknown|unconfirmed|inspect finalized channel/i.test(failure)) {
       outcome = 'pending';
       schedule.stopped = true;
@@ -535,7 +591,11 @@ async function runScheduledAutoInference(jobIndex: number): Promise<void> {
         console.error('Could not persist automatic inference stats:', message(error));
       }
     }
-    job.status = 'finished';
+    if (!preservePendingJob) job.status = 'finished';
+    if (!preservePendingJob) {
+      const nextPending = schedule.jobs.find((candidate) => candidate.status === 'pending');
+      if (nextPending) nextPending.at = new Date(Date.now() + 1000).toISOString();
+    }
     try {
       await saveTodaySchedule(schedule);
     } catch (error) {
@@ -545,7 +605,7 @@ async function runScheduledAutoInference(jobIndex: number): Promise<void> {
     busy = false;
     autoInferenceRunning = false;
   }
-  await armAutoInference();
+    await armAutoInference();
 }
 
 async function notifyAutoInference(text: string): Promise<void> {
@@ -747,6 +807,12 @@ bot.callbackQuery(/^faucet:confirm:(.+)$/, async (ctx) => {
     await ctx.reply(faucetResultMessage(result));
     faucetBusy = false;
   } catch (error) {
+    if (error instanceof FeeMultiplierSpikeError && address && ctx.chat) {
+      return askFeeMultiplierOverride(ctx, {
+        kind: 'faucet', chatId: ctx.chat.id, address, nonce: requestNonce,
+        network: selectedNetwork, endpoint: error.endpoint, multiplierRaw: error.multiplierRaw.toString(),
+      });
+    }
     const output = errorOutput(error);
     const cliError = extractCliError(output);
     const nonce = extractFaucetNonce(output) ?? requestNonce;
@@ -900,14 +966,14 @@ async function sendFaucetContinuationApproval(pending: PendingFaucetRetry, detai
   );
 }
 
-async function reconcileFaucet(chatId: number, id: string): Promise<void> {
+async function reconcileFaucet(chatId: number, id: string, feeOverrideMultiplierRaw?: bigint): Promise<void> {
   let pending = pendingFaucetRetry;
   if (!pending || pending.id !== id) return;
   pending.attempts += 1;
   await persistFaucetRetry(pending);
   pending.requestInProgress = true;
   try {
-    const result = await requestFaucet(pending.address, pending.network, pending.nonce);
+    const result = await requestFaucet(pending.address, pending.network, pending.nonce, feeOverrideMultiplierRaw);
     if (pendingFaucetRetry?.id === id) {
       pendingFaucetRetry = undefined;
       await clearPersistedFaucetRetry();
@@ -918,6 +984,32 @@ async function reconcileFaucet(chatId: number, id: string): Promise<void> {
     if (pendingFaucetRetry?.id !== id) return;
     pending = pendingFaucetRetry;
     pending.requestInProgress = false;
+    if (error instanceof FeeMultiplierSpikeError) {
+      const awaitingFeeApproval: PendingFaucetRetry = {
+        ...pending,
+        keepTrying: false,
+        awaitingApproval: false,
+        timer: undefined,
+      };
+      pendingFaucetRetry = awaitingFeeApproval;
+      await persistFaucetRetry(awaitingFeeApproval);
+      const feeApprovalId = randomUUID();
+      pendingFeeOverride = {
+        id: feeApprovalId,
+        kind: 'faucet',
+        chatId,
+        address: awaitingFeeApproval.address,
+        nonce: awaitingFeeApproval.nonce,
+        network: awaitingFeeApproval.network,
+        endpoint: error.endpoint,
+        multiplierRaw: error.multiplierRaw.toString(),
+        retry: awaitingFeeApproval,
+      };
+      await bot.api.sendMessage(chatId, feeSpikeMessage(error.endpoint, error.multiplierRaw), {
+        reply_markup: feeSpikeKeyboard(feeApprovalId),
+      });
+      return;
+    }
     const cliError = extractCliError(errorOutput(error));
     const output = errorOutput(error);
     if (cliError?.code === 'FAUCET_OUTCOME_UNKNOWN') {
@@ -1297,8 +1389,134 @@ bot.callbackQuery(/^direct:confirm:(.+)$/, async (ctx) => {
     return ctx.answerCallbackQuery({ text: 'This paid request is no longer active.' });
   }
   pendingDirectRequest = undefined;
-  await ctx.answerCallbackQuery({ text: 'Submitting the approved paid Testnet request via signed offer.' });
+  await ctx.answerCallbackQuery({ text: 'Checking live RPC health and fee multiplier.' });
   await ctx.editMessageReplyMarkup();
+
+  const current = await selectTestnetRpcEndpoint();
+  if (current.feeMultiplierRaw > MAX_FEE_MULTIPLIER_RAW) {
+    return askFeeMultiplierOverride(ctx, {
+      kind: 'direct', chatId: ctx.chat!.id, request: pending,
+      endpoint: current.endpoint, multiplierRaw: current.feeMultiplierRaw.toString(),
+    });
+  }
+  await runManualPaidInference(ctx, pending, current.endpoint);
+});
+
+bot.callbackQuery(/^fee-override:(proceed|cancel):(.+)$/, async (ctx) => {
+  const [action, id] = ctx.match.slice(1);
+  const pending = pendingFeeOverride;
+  if (!pending || pending.id !== id || pending.chatId !== ctx.chat?.id) {
+    return ctx.answerCallbackQuery({ text: 'This fee approval is no longer active.' });
+  }
+  if (action === 'cancel') {
+    pendingFeeOverride = undefined;
+    if (pending.kind === 'direct') busy = false;
+    else if (pending.kind === 'auto') {
+      const schedule = await getTodaySchedule();
+      const job = schedule.jobs[pending.jobIndex];
+      if (job?.status === 'pending') job.at = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+      await saveTodaySchedule(schedule);
+      await armAutoInference();
+    } else if (pending.autoResume) {
+      const schedule = await getTodaySchedule();
+      const job = schedule.jobs[pending.autoResume.jobIndex];
+      if (job?.status === 'pending') job.at = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+      await saveTodaySchedule(schedule);
+      await armAutoInference();
+      faucetBusy = false;
+    } else {
+      faucetBusy = false;
+    }
+    await ctx.answerCallbackQuery({ text: 'Cancelled; no transaction was submitted.' });
+    await ctx.editMessageReplyMarkup();
+    return ctx.reply('Cancelled and waiting for fee conditions to clear. No transaction was submitted and 0 FLOP was escrowed.');
+  }
+
+  await ctx.answerCallbackQuery({ text: 'Rechecking current finalized RPC fee conditions.' });
+  const current = await selectTestnetRpcEndpoint();
+  const approvedRaw = BigInt(pending.multiplierRaw);
+  if (current.feeMultiplierRaw > approvedRaw) {
+    pendingFeeOverride = undefined;
+    await ctx.editMessageReplyMarkup();
+    return askFeeMultiplierOverride(ctx, {
+      ...pending,
+      id: randomUUID(),
+      endpoint: current.endpoint,
+      multiplierRaw: current.feeMultiplierRaw.toString(),
+    });
+  }
+  pendingFeeOverride = undefined;
+  await ctx.editMessageReplyMarkup();
+  if (pending.kind === 'direct') {
+    await runManualPaidInference(
+      ctx,
+      pending.request,
+      current.endpoint,
+      current.feeMultiplierRaw > MAX_FEE_MULTIPLIER_RAW ? approvedRaw : undefined,
+    );
+    return;
+  }
+  if (pending.kind === 'auto') {
+    await ctx.reply('Proceeding with the scheduled inference using the approved fee multiplier ceiling.');
+    await runScheduledAutoInference(
+      pending.jobIndex,
+      pending.prompt,
+      current.feeMultiplierRaw > MAX_FEE_MULTIPLIER_RAW ? approvedRaw : undefined,
+    );
+    return;
+  }
+  if (pending.retry) {
+    pendingFaucetRetry = pending.retry;
+    await persistFaucetRetry(pending.retry);
+    await reconcileFaucet(pending.chatId, pending.retry.id, approvedRaw);
+    return;
+  }
+  try {
+    const result = await requestFaucet(pending.address, pending.network, pending.nonce, approvedRaw);
+    faucetBusy = false;
+    await ctx.reply(faucetResultMessage(result));
+    if (pending.autoResume) {
+      await ctx.reply('Continuing the queued automatic inference.');
+      await runScheduledAutoInference(pending.autoResume.jobIndex, pending.autoResume.prompt);
+    }
+  } catch (error) {
+    if (error instanceof FeeMultiplierSpikeError) {
+      return askFeeMultiplierOverride(ctx, {
+        kind: 'faucet', chatId: pending.chatId, address: pending.address, nonce: pending.nonce,
+        network: pending.network, endpoint: error.endpoint, multiplierRaw: error.multiplierRaw.toString(), autoResume: pending.autoResume,
+      });
+    }
+    faucetBusy = false;
+    await ctx.reply(`Faucet request failed: ${message(error)}`);
+  }
+});
+
+async function askFeeMultiplierOverride(
+  ctx: Context,
+  pending: NewFeeOverride,
+): Promise<void> {
+  const id = pending.id ?? randomUUID();
+  pendingFeeOverride = { ...pending, id } as PendingFeeOverride;
+  const multiplierRaw = BigInt(pending.multiplierRaw);
+  await ctx.reply(feeSpikeMessage(pending.endpoint, multiplierRaw), { reply_markup: feeSpikeKeyboard(id) });
+}
+
+function feeSpikeMessage(endpoint: string, multiplierRaw: bigint): string {
+  return `Chain fees are spiking. Active RPC: ${endpoint}. Current multiplier: ${formatFeeMultiplier(multiplierRaw)}, above the 50x ceiling. No extrinsic was submitted, no channel was opened, and 0 FLOP has been escrowed. Do you want to force this transaction through anyway, or cancel and wait for congestion to clear?`;
+}
+
+function feeSpikeKeyboard(id: string): InlineKeyboard {
+  return new InlineKeyboard()
+    .text('Proceed anyway', `fee-override:proceed:${id}`)
+    .text('Cancel / wait', `fee-override:cancel:${id}`);
+}
+
+async function runManualPaidInference(
+  ctx: Context,
+  pending: NonNullable<typeof pendingDirectRequest>,
+  rpcEndpoint: string,
+  feeOverrideRaw?: bigint,
+): Promise<void> {
 
   let activityId: string | undefined;
   let outcome: 'settled' | 'pending' | 'failed' = 'failed';
@@ -1306,7 +1524,7 @@ bot.callbackQuery(/^direct:confirm:(.+)$/, async (ctx) => {
   let channel: string | undefined;
   let settleTx: string | undefined;
   try {
-    const feeEstimateRaw = await quoteDirectMinerOpenFee(pending.miner);
+    const feeEstimateRaw = await quoteDirectMinerOpenFee(pending.miner, rpcEndpoint);
     const confirmedFeeRaw = BigInt(pending.miner.estimatedOpenFeeRaw);
     if (feeEstimateRaw > confirmedFeeRaw + paidFeeIncreaseToleranceRaw) {
       const increaseRaw = feeEstimateRaw - confirmedFeeRaw;
@@ -1321,7 +1539,7 @@ bot.callbackQuery(/^direct:confirm:(.+)$/, async (ctx) => {
     }
     activityId = await recordInferenceStarted('paid-offer', miner.model);
     await ctx.reply(`Submitting once to the selected Testnet miner ${miner.miner} via signed offer. ${paidSpendDescription(miner)}`);
-    const result = await runDirectMinerInference(pending.prompt, miner);
+    const result = await runDirectMinerInference(pending.prompt, miner, rpcEndpoint, feeOverrideRaw);
     channel = result.channel;
     settleTx = result.settle_tx;
     outcome = result.settle_tx ? 'settled' : 'pending';
@@ -1334,6 +1552,14 @@ bot.callbackQuery(/^direct:confirm:(.+)$/, async (ctx) => {
     await ctx.reply(`Paid Testnet inference${outcome === 'settled' ? ' (settlement reported)' : ' (settlement pending)'}:\n${(result.reply ?? 'The CLI returned no reply text.').slice(0, 2500)}\n\n${details}`);
   } catch (error) {
     failure = message(error);
+    if (error instanceof FeeMultiplierSpikeError && ctx.chat) {
+      pendingFeeOverride = undefined;
+      await askFeeMultiplierOverride(ctx, {
+        kind: 'direct', chatId: ctx.chat.id, request: pending,
+        endpoint: error.endpoint, multiplierRaw: error.multiplierRaw.toString(),
+      });
+      return;
+    }
     if (/\bchannel\b\s*:?\s*0x[0-9a-f]{16,}/i.test(failure)
       || /outcome unknown|unconfirmed|reconcile finalized state|process.*(?:terminated|interrupted|killed)/i.test(failure)) outcome = 'pending';
     if (outcome !== 'pending' && await offerCliSdkUpdate(error)) return;
@@ -1348,9 +1574,9 @@ bot.callbackQuery(/^direct:confirm:(.+)$/, async (ctx) => {
         console.error('Could not persist direct inference stats:', message(error));
       }
     }
-    busy = false;
+    if (pendingFeeOverride?.kind !== 'direct') busy = false;
   }
-});
+}
 
 function formatFlop(raw: string): string {
   const value = BigInt(raw);

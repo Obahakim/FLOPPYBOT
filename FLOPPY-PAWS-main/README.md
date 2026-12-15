@@ -24,7 +24,7 @@ Manual `/infer` rediscovers miners through FLOPMesh on every request, so a faile
 - A Testnet broker key for the free route, or a funded Testnet wallet for paid inference
 
 The FLOP CLI and client are installed from the versions pinned in `package-lock.json`. The CLI is pinned to 0.12.0 for the signed-offer session route.
-The bot uses the FLOP Testnet WebSocket RPC (`FLOP_RPC_URL=wss://testnet.flop.network`) so block and state reads stay on the same connection. The default fallback is intentionally set to the same endpoint (`FLOP_RPC_FALLBACK_URL=wss://testnet.flop.network`); duplicate endpoints are removed. Configure a separate fallback only after verifying that it serves the same Testnet genesis and can read recent block hashes consistently. Unknown-block reads are retried up to three times. RPC connections allow up to 120 seconds (`FLOP_RPC_TIMEOUT_MS=120000`). Paid session submissions and faucet requests are never automatically retried on another RPC endpoint.
+Before each Testnet operation, FLOPPY concurrently probes the official RPC, PublicNode, configured candidates, and live RPC URLs discovered from FLOPAgent/Gridnode pages. It filters unhealthy or syncing endpoints, reads the live fee multiplier, then selects by lowest multiplier and latency. Read-only operations can fail over to another healthy RPC. Before a transaction or paid session, a multiplier above 50x halts execution and asks for explicit Telegram approval; an approved multiplier is rechecked before signing. Transaction/session submissions are not replayed after an unknown outcome; the reported channel must be reconciled before any retry. `FLOP_RPC_URL` and `FLOP_RPC_FALLBACK_URL` are optional extra candidates, not primary endpoints.
 If FLOPPY detects an error that looks like a CLI/SDK runtime incompatibility, it asks before updating. Approval runs this command from the project root:
 
 ```powershell
@@ -85,7 +85,7 @@ FLOP_KEY_PASSWORD=your-local-keystore-password
 FLOP_DIRECT_MAX_FLOP=2
 ```
 
-The setup program creates these wallet values when you choose the paid route. `FLOP_DIRECT_MAX_FLOP` is the default maximum escrow allowed for a manual request (2 FLOP by default, up to 100 FLOP); `/infer --max-flop <amount> <prompt>` overrides it for one request. The bot selects the current verified offer's minimum plus 0.05 FLOP, so the escrow can vary as offers and requests change. Scheduled inference searches for offers whose minimum plus buffer fits within a 2 FLOP escrow ceiling, then caps escrow plus the estimated opening fee at 2 FLOP per session and 10 FLOP per machine-local day. Fees are estimates and may change before inclusion; balance checks retain a 25% fee safety margin. Review the offer minimum, selected escrow, and fee estimate before confirming. The wallet also supports `/faucet`, `/balance`, and `/wallet`.
+The setup program creates these wallet values when you choose the paid route. `FLOP_DIRECT_MAX_FLOP` is the default maximum escrow allowed for a manual request (2 FLOP by default, up to 100 FLOP); `/infer --max-flop <amount> <prompt>` overrides it for one request. The bot selects the current verified offer's minimum plus 0.05 FLOP, so the escrow can vary as offers and requests change. Automatic inference runs continuously, selects offers up to 4 FLOP escrow per session, and has no daily spend cap. It requests detailed answers with a 2,500-token output limit and automatically requests a faucet grant when balance is too low. Fees are estimates and may change before inclusion; balance checks retain a 25% fee safety margin. Review the offer minimum, selected escrow, and fee estimate before confirming. The wallet also supports `/faucet`, `/balance`, and `/wallet`.
 
 ## Start the bot
 
@@ -113,7 +113,7 @@ For a production-style compiled launch, run `npm run build` followed by `npm sta
 - `/stats` — show local inference outcomes, including the free/unscored trial count.
 - `/pause` and `/resume` — pause or resume inference actions.
 
-When `FLOP_AUTO_INFER_ENABLED=true`, FLOPPY can schedule 3–5 random paid Testnet prompts daily between 08:00 and 22:00 machine-local time. This is off by default and is a separate opt-in from manual per-request spend confirmation. Scheduled sessions only proceed with miners whose signed-offer minimum plus buffer fits within a 2 FLOP escrow ceiling. Escrow plus the estimated opening fee is capped at 2 FLOP per session and 10 FLOP per machine-local day. The scheduler checks wallet balance against a live fee estimate plus a 25% safety margin and does not resubmit an unresolved result.
+When `FLOP_AUTO_INFER_ENABLED=true`, FLOPPY continuously runs paid Testnet inference around the clock. It selects an offer miner with up to 4 FLOP escrow per inference, requests long, detailed answers (up to 2,500 generated tokens), and starts the next run immediately after a settled or safely failed run. There is no daily spend ceiling. When free balance is too low for the next session, it requests a faucet grant automatically and resumes after a confirmed claim. Fee multipliers above 50x pause for explicit Telegram approval. Unknown inference or faucet outcomes remain quarantined for reconciliation and are never blindly retried; an unknown claim or unavailable faucet may pause automation.
 
 ## Safety and limits
 
