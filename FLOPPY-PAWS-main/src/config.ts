@@ -13,6 +13,7 @@ const schema = z.object({
   FLOP_RPC_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(120_000).default(120_000),
   FLOP_RECOVERY_MAX_FEE_MULTIPLIER: z.string().regex(/^(?:0|[1-9]\d*)(?:\.\d+)?$/).default('50'),
   FLOP_RECOVERY_MIN_FREE_FLOP: z.string().regex(/^(?:0|[1-9]\d*)(?:\.\d+)?$/).default('1'),
+  FLOP_MAX_OPEN_CHANNELS: z.coerce.number().int().min(1).max(100).default(3),
   FLOP_KEYSTORE_PATH: optionalText,
   FLOP_DID_KEYSTORE_PATH: optionalText,
   FLOP_DID: z.preprocess((value) => value === '' ? undefined : value, z.string().startsWith('did:key:').optional()),

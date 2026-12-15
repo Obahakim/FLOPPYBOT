@@ -78,3 +78,9 @@ export async function inferenceStats(): Promise<{
     lastStartedAt: activities.at(-1)?.startedAt,
   };
 }
+
+export async function unsettledInferenceReports(): Promise<Activity[]> {
+  return (await readActivities())
+    .filter((activity) => activity.status === 'pending' || activity.status === 'running')
+    .sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+}

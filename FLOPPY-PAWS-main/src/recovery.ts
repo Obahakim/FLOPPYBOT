@@ -6,9 +6,11 @@ import { hexToU8a, u8aToHex } from '@polkadot/util';
 import { cryptoWaitReady, decodeAddress } from '@polkadot/util-crypto';
 import { config } from './config.js';
 import { formatFeeMultiplier, selectHealthyTestnetRpc } from './rpc-pool.js';
+import { FLOPPYBOT_WALLET } from './roles.js';
 
 const flopScale = 10n ** 18n;
-const channelPageSize = 250;
+const explorerPageSize = 100;
+const explorerUrl = 'https://testnet.flopscan.io/api/compute-channels';
 
 export type RecoveryChannel = {
   id: string;
@@ -116,68 +118,96 @@ function channelExpiryBlock(channel: any, api: Awaited<ReturnType<typeof selectH
   return undefined;
 }
 
+type ExplorerChannel = { channelId: string; agent: string; status: string };
+
+async function explorerWalletChannels(ownerAddress: string): Promise<ExplorerChannel[]> {
+  const channels: ExplorerChannel[] = [];
+  let offset = 0;
+  for (;;) {
+    const url = new URL(explorerUrl);
+    url.searchParams.set('agent', ownerAddress);
+    url.searchParams.set('limit', String(explorerPageSize));
+    url.searchParams.set('offset', String(offset));
+    let response: Response;
+    try {
+      response = await fetch(url, { headers: { accept: 'application/json' }, redirect: 'error', signal: AbortSignal.timeout(15_000) });
+    } catch (error) {
+      throw new Error(`Could not reach FLOPScan wallet channel history.${error instanceof Error ? ` ${error.message}` : ''}`);
+    }
+    if (!response.ok) throw new Error(`FLOPScan wallet channel history returned HTTP ${response.status}; refusing to fall back to a full chain scan.`);
+    let result: unknown;
+    try { result = await response.json(); } catch { throw new Error('FLOPScan wallet channel history returned invalid JSON.'); }
+    if (!result || typeof result !== 'object') throw new Error('FLOPScan wallet channel history response is malformed.');
+    const body = result as { data?: unknown; pagination?: { total?: unknown; hasMore?: unknown } };
+    if (!Array.isArray(body.data)) throw new Error('FLOPScan wallet channel history did not contain a data list.');
+    for (const entry of body.data) {
+      if (!entry || typeof entry !== 'object') continue;
+      const row = entry as Record<string, unknown>;
+      if (typeof row.channelId !== 'string' || !/^0x[0-9a-f]{64}$/i.test(row.channelId)
+        || typeof row.agent !== 'string' || typeof row.status !== 'string') continue;
+      // Treat the server-side agent filter as a convenience, not as proof.
+      if (row.agent === ownerAddress) channels.push({ channelId: row.channelId, agent: row.agent, status: row.status });
+    }
+    const pageSize = body.data.length;
+    const hasMore = body.pagination?.hasMore === true;
+    if (!hasMore || pageSize === 0) break;
+    offset += pageSize;
+  }
+  return channels;
+}
+
 async function ownedChannels(
   api: Awaited<ReturnType<typeof selectHealthyTestnetRpc>>['api'],
   ownerAddress: string,
 ): Promise<{ block: bigint; channels: RecoveryChannel[]; at: Awaited<ReturnType<typeof finalizedSnapshot>>['at'] }> {
   const { at, block } = await finalizedSnapshot(api);
   const storage = (at.query as any).computeChannel?.channels;
-  if (!storage?.entriesPaged) throw new Error('This Testnet runtime does not expose paged compute-channel storage.');
+  if (typeof storage !== 'function') throw new Error('This Testnet runtime does not expose compute-channel lookup.');
+  const indexedChannels = await explorerWalletChannels(ownerAddress);
   const ownerKey = u8aToHex(decodeAddress(ownerAddress)).toLowerCase();
   const channels: RecoveryChannel[] = [];
-  let scanned = 0;
-  let startKey: string | undefined;
-  let lastKey = '';
-  for (;;) {
-    const page = await storage.entriesPaged({ args: [], pageSize: channelPageSize, ...(startKey ? { startKey } : {}) }) as Array<[any, any]>;
-    if (page.length === 0) break;
-    for (const [key, option] of page) {
-      const keyHex = key.toHex();
-      if (keyHex <= lastKey || !option.isSome) continue;
-      const channel = option.unwrap();
-      if (channel.agentKey.toHex().toLowerCase() !== ownerKey) continue;
-      const state = channel.state.type;
-      const openedAt = BigInt(channel.openedAt.toString());
-      const expiryBlock = channelExpiryBlock(channel, api);
-      const supported = state === 'Open' || state === 'PendingAck';
-      const eligible = supported && expiryBlock !== undefined && block > expiryBlock;
-      channels.push({
-        id: key.args[0]!.toHex(),
-        state,
-        openedAt: openedAt.toString(),
-        ...(expiryBlock === undefined ? {} : { expiryBlock: expiryBlock.toString() }),
-        currentBlock: block.toString(),
-        escrow: amountText(BigInt(channel.escrow.toString())),
-        eligible,
-        eligibility: !supported ? 'not an open recoverable channel'
-          : expiryBlock === undefined ? 'expiry is not exposed by this runtime state; skipped safely'
-            : eligible ? 'expired at finalized head' : 'not expired yet',
-      });
-    }
-    const finalKey = page[page.length - 1]?.[0];
-    scanned += page.length;
-    if (scanned % 5_000 < channelPageSize || page.length < channelPageSize) {
-      console.log(`Recovery scan: read ${scanned} channel records; matched ${channels.length} for ${ownerAddress}.`);
-    }
-    if (!finalKey || page.length < channelPageSize) break;
-    lastKey = finalKey.toHex();
-    startKey = finalKey.toHex();
+  for (const indexed of indexedChannels) {
+    if (!['open', 'pendingack', 'pending_ack', 'pending-ack'].includes(indexed.status.toLowerCase())) continue;
+    const option = await storage(indexed.channelId);
+    if (!option.isSome) continue;
+    const channel = option.unwrap();
+    // Explorer history selects the candidate IDs; finalized chain state is
+    // authoritative for wallet ownership, liveness, expiry, and recovery.
+    if (channel.agentKey.toHex().toLowerCase() !== ownerKey) continue;
+    const state = channel.state.type;
+    if (state !== 'Open' && state !== 'PendingAck') continue;
+    const openedAt = BigInt(channel.openedAt.toString());
+    const expiryBlock = channelExpiryBlock(channel, api);
+    const eligible = expiryBlock !== undefined && block > expiryBlock;
+    channels.push({
+      id: indexed.channelId,
+      state,
+      openedAt: openedAt.toString(),
+      ...(expiryBlock === undefined ? {} : { expiryBlock: expiryBlock.toString() }),
+      currentBlock: block.toString(),
+      escrow: amountText(BigInt(channel.escrow.toString())),
+      eligible,
+      eligibility: expiryBlock === undefined ? 'expiry is not exposed by this runtime state; skipped safely'
+        : eligible ? 'expired at finalized head' : 'not expired yet',
+    });
   }
   channels.sort((a, b) => a.id.localeCompare(b.id));
   for (const channel of channels) {
-    console.log(`Recovery scan: channel=${channel.id} state=${channel.state} expiry=${channel.expiryBlock ?? 'unknown'} finalized=${channel.currentBlock} result=${channel.eligibility}`);
+    console.log(`Wallet recovery audit: channel=${channel.id} state=${channel.state} expiry=${channel.expiryBlock ?? 'unknown'} finalized=${channel.currentBlock} result=${channel.eligibility}`);
   }
   return { block, channels, at };
 }
 
-export async function scanExpiredTestnetChannels(): Promise<{ wallet: string; block: string; channels: RecoveryChannel[] }> {
+export async function scanExpiredTestnetChannels(): Promise<{ wallet: string; block: string; freeFlop: string; channels: RecoveryChannel[] }> {
   const pair = await loadRecoverySigner();
   const profile = getFlopNetworkProfile('testnet');
   if (!profile.expectedGenesisHash) throw new Error('The Testnet profile has no pinned genesis hash.');
   const rpc = await selectHealthyTestnetRpc();
   try {
-    const view = await ownedChannels(rpc.api, pair.address);
-    return { wallet: pair.address, block: view.block.toString(), channels: view.channels };
+    if (pair.address !== FLOPPYBOT_WALLET) throw new Error(`Configured signer ${pair.address} does not match FLOPPYBOT wallet ${FLOPPYBOT_WALLET}.`);
+    const view = await ownedChannels(rpc.api, FLOPPYBOT_WALLET);
+    const account = await (view.at.query as any).system.account(FLOPPYBOT_WALLET);
+    return { wallet: FLOPPYBOT_WALLET, block: view.block.toString(), freeFlop: amountText(BigInt(account.data.free.toString())), channels: view.channels };
   } finally {
     await rpc.disconnect();
   }
@@ -188,6 +218,7 @@ export async function recoverExpiredTestnetChannels(
   approvedMultiplier?: bigint,
 ): Promise<RecoveryRunResult> {
   const pair = await loadRecoverySigner();
+  if (pair.address !== FLOPPYBOT_WALLET) throw new Error(`Configured signer ${pair.address} does not match FLOPPYBOT wallet ${FLOPPYBOT_WALLET}.`);
   const rpc = await selectHealthyTestnetRpc();
   const maxMultiplier = multiplierRaw(config.FLOP_RECOVERY_MAX_FEE_MULTIPLIER);
   const minimumFreeRaw = amountRaw(config.FLOP_RECOVERY_MIN_FREE_FLOP);
