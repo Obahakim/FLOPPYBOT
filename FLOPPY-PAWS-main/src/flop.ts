@@ -13,6 +13,9 @@ import { assertFeeMultiplierWithinLimit, FeeMultiplierSpikeError, MAX_FEE_MULTIP
 const execFileAsync = promisify(execFile);
 const flopScale = 10n ** 18n;
 const spikeEscrowMinimumRaw = 25n * flopScale / 10n;
+const spikeFeeMultiplierRaw = 50n * 10n ** 18n;
+const spikeSessionDurationSeconds = 8_000;
+const normalSessionDurationSeconds = 5_000;
 export type GatewayNetwork = 'testnet' | 'devnet';
 
 function isRpcConnectionError(error: unknown): boolean {
@@ -302,11 +305,12 @@ async function validateTestnetMiner(
   };
   let estimatedOpenFeeRaw = await estimateOfferOpenFee(selectedMiner, modelDetails, offer, signedOffer.minerSignature);
   const liveMultiplierRaw = await readNextFeeMultiplier();
-  const spikeWindow = liveMultiplierRaw > 40n * 10n ** 18n;
+  const spikeWindow = liveMultiplierRaw > spikeFeeMultiplierRaw;
   if (spikeWindow && miner.model !== 'qwen/qwen3-14b') {
-    throw new Error(`Fees are above 40x; automatic spike sessions require qwen/qwen3-14b so the token budget can support the larger escrow. ${miner.model} was skipped before opening.`);
+    throw new Error(`Fees are above 50x; spike sessions require qwen/qwen3-14b so the token budget can support the larger escrow. ${miner.model} was skipped before opening.`);
   }
   const offerMaxDurationBlocks = parseOfferBigInt(offer.maxDuration, 'maximum duration');
+  if (offerMaxDurationBlocks <= 0n) throw new Error('The signed offer has no usable channel duration.');
   if (spikeWindow) {
     // The opening fee is the only fee quote available before a session exists;
     // use it as a conservative, live settlement-fee proxy for escrow sizing.
@@ -315,10 +319,7 @@ async function validateTestnetMiner(
     escrowRaw = escrowRaw > escrowFloorRaw ? escrowRaw : escrowFloorRaw;
     const targetRaw = flopAmountToRaw(miner.maxFlop);
     if (escrowRaw > targetRaw) {
-      throw new Error(`Live fees above 40x require at least ${rawToFlopAmount(escrowRaw)} FLOP escrow (2.5x the quoted extrinsic fee), above this request's ${miner.maxFlop} FLOP spend cap. No channel was opened.`);
-    }
-    if (offerMaxDurationBlocks < 7200n) {
-      throw new Error(`Live fees are above 40x, but this miner's signed offer allows only ${offerMaxDurationBlocks} duration blocks; at least 7200 are required for spike-window settlement. No channel was opened.`);
+      throw new Error(`Live fees above 50x require at least ${rawToFlopAmount(escrowRaw)} FLOP escrow (2.5x the quoted extrinsic fee), above this request's ${miner.maxFlop} FLOP spend cap. No channel was opened.`);
     }
     selectedMiner = { ...selectedMiner, maxFlop: rawToFlopAmount(escrowRaw) };
     estimatedOpenFeeRaw = await estimateOfferOpenFee(selectedMiner, modelDetails, offer, signedOffer.minerSignature);
@@ -752,8 +753,8 @@ export async function runDirectMinerInference(
   let client: FlopClient | undefined;
   try {
     if (feeOverrideMultiplierRaw === undefined) assertFeeMultiplierWithinLimit(selection);
-    if (selection.feeMultiplierRaw > 40n * 10n ** 18n && !miner.spikeWindow) {
-      throw new Error('Fees crossed 40x after this request was compute-sized. No channel was opened; send /infer again so model, prompt length, output tokens and escrow can be reviewed together.');
+    if (selection.feeMultiplierRaw > spikeFeeMultiplierRaw && !miner.spikeWindow) {
+      throw new Error('Fees crossed 50x after this request was compute-sized. No channel was opened; send /infer again so model, prompt length, output tokens and escrow can be reviewed together.');
     }
     const excluded = new Set<string>();
     for (let attempt = 0; ; attempt += 1) {
@@ -792,9 +793,13 @@ export async function runDirectMinerInference(
     }
     const offerMaxDurationBlocks = BigInt(miner.offerMaxDurationBlocks ?? '0');
     const blockMs = BigInt((selection.api.consts as any).babe.expectedBlockTime.toString());
-    const spikeDurationSeconds = offerMaxDurationBlocks >= 7200n && blockMs > 0n
-      ? Number((7200n * blockMs + 999n) / 1000n)
-      : undefined;
+    if (blockMs <= 0n) throw new Error('The Testnet runtime returned an invalid expected block time.');
+    const desiredDurationSeconds = miner.spikeWindow ? spikeSessionDurationSeconds : normalSessionDurationSeconds;
+    const offerDurationSeconds = Number(offerMaxDurationBlocks * blockMs / 1000n);
+    const sessionDurationSeconds = Math.min(desiredDurationSeconds, offerDurationSeconds);
+    if (!Number.isSafeInteger(sessionDurationSeconds) || sessionDurationSeconds <= 0) {
+      throw new Error('The selected signed offer has no usable duration after applying its block limit.');
+    }
     let result;
     try {
       result = await runDirectSession({
@@ -805,9 +810,7 @@ export async function runDirectMinerInference(
         prompt: sessionPrompt,
         maxFlop: flopAmountToRaw(miner.maxFlop),
         maxTokens: miner.plannedMaxTokens,
-        ...(spikeDurationSeconds !== undefined
-          ? { maxDurationSeconds: spikeDurationSeconds }
-          : {}),
+        maxDurationSeconds: sessionDurationSeconds,
         beforeOpen: async (method, args) => {
           const call = (client!.api.tx as any).computeChannel?.[method];
           if (typeof call !== 'function') throw new Error(`Cannot quote ${method} immediately before opening the paid channel.`);
@@ -816,21 +819,18 @@ export async function runDirectMinerInference(
             (client!.api.query as any).transactionPayment.nextFeeMultiplier(),
           ]);
           const liveMultiplierRaw = BigInt(multiplierCodec.toString());
-          if (liveMultiplierRaw > 40n * 10n ** 18n) {
+          if (liveMultiplierRaw > spikeFeeMultiplierRaw) {
             const estimatedSettlementFeeRaw = BigInt(fee.partialFee.toString());
             const feeBasedFloorRaw = (estimatedSettlementFeeRaw * 5n + 1n) / 2n;
             const escrowFloorRaw = feeBasedFloorRaw > spikeEscrowMinimumRaw ? feeBasedFloorRaw : spikeEscrowMinimumRaw;
             if (flopAmountToRaw(miner.maxFlop) < escrowFloorRaw) {
-              throw new Error(`Fees rose above 40x immediately before opening; escrow ${miner.maxFlop} FLOP is below the required ${rawToFlopAmount(escrowFloorRaw)} FLOP floor. No channel was opened; review the higher spend before retrying.`);
-            }
-            if (BigInt(miner.offerMaxDurationBlocks ?? '0') < 7200n) {
-              throw new Error('Fees rose above 40x immediately before opening, but this signed miner offer does not allow the 7200-block duration required for a spike window. No channel was opened.');
+              throw new Error(`Fees rose above 50x immediately before opening; escrow ${miner.maxFlop} FLOP is below the required ${rawToFlopAmount(escrowFloorRaw)} FLOP floor. No channel was opened; review the higher spend before retrying.`);
             }
             if (miner.model !== 'qwen/qwen3-14b') {
-              throw new Error(`Fees rose above 40x immediately before opening; ${miner.model} does not meet the qwen/qwen3-14b spike-window model policy. No channel was opened.`);
+              throw new Error(`Fees rose above 50x immediately before opening; ${miner.model} does not meet the qwen/qwen3-14b spike-window model policy. No channel was opened.`);
             }
             if (!miner.spikeWindow) {
-              throw new Error('Fees crossed 40x after this request was compute-sized. No channel was opened; send /infer again to review the spike-window compute plan.');
+              throw new Error('Fees crossed 50x after this request was compute-sized. No channel was opened; send /infer again to review the spike-window compute plan.');
             }
           }
           const finalizedHash = await client!.api.rpc.chain.getFinalizedHead();
