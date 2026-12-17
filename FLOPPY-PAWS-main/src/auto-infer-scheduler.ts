@@ -3,8 +3,6 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 
 const statePath = resolve('.data/auto-infer-schedule.json');
-const startMinute = 8 * 60;
-const endMinute = 22 * 60;
 
 export type AutoInferenceJob = {
   at: string;
@@ -12,7 +10,7 @@ export type AutoInferenceJob = {
 };
 
 export type AutoInferenceDay = {
-  budgetVersion: 4;
+  budgetVersion: 5;
   date: string;
   jobs: AutoInferenceJob[];
   spentRaw: string;
@@ -34,12 +32,17 @@ export async function getTodaySchedule(now = new Date()): Promise<AutoInferenceD
       && typeof parsed.spentRaw === 'string' && /^\d+$/.test(parsed.spentRaw)
       && typeof parsed.stopped === 'boolean'
       && (parsed.stoppedReason === undefined || ['low_balance', 'balance_check_failed', 'daily_cap', 'session_cap', 'schedule_migration', 'spend_limit_migration', 'configuration', 'unresolved', 'dependency_update_required'].includes(parsed.stoppedReason))
-      && (parsed.budgetVersion === undefined || parsed.budgetVersion === 2 || parsed.budgetVersion === 3 || parsed.budgetVersion === 4)) {
-      if (parsed.budgetVersion === 4 && parsed.date === date) return parsed as AutoInferenceDay;
-
-      if (parsed.budgetVersion !== 4) {
-        const migrated = { ...parsed, budgetVersion: 4, date, stopped: true, stoppedReason: 'schedule_migration' } as AutoInferenceDay;
-        for (const job of migrated.jobs) if (job.status === 'pending') job.status = 'skipped';
+      && (parsed.budgetVersion === undefined || parsed.budgetVersion === 2 || parsed.budgetVersion === 3 || parsed.budgetVersion === 4 || parsed.budgetVersion === 5)) {
+      if (parsed.date === date) {
+        if (parsed.budgetVersion === 5) return parsed as AutoInferenceDay;
+        const migrated = { ...parsed, budgetVersion: 5 } as AutoInferenceDay;
+        if (['daily_cap', 'session_cap', 'schedule_migration', 'spend_limit_migration'].includes(migrated.stoppedReason ?? '')) {
+          migrated.stopped = false;
+          delete migrated.stoppedReason;
+        }
+        if (!migrated.stopped && !migrated.jobs.some((job) => job.status === 'pending' || job.status === 'running')) {
+          migrated.jobs.push({ at: new Date(now.getTime() + 1000).toISOString(), status: 'pending' });
+        }
         await saveTodaySchedule(migrated);
         return migrated;
       }
@@ -52,7 +55,7 @@ export async function getTodaySchedule(now = new Date()): Promise<AutoInferenceD
   }
 
   const jobs = createJobs(date);
-  const schedule: AutoInferenceDay = { budgetVersion: 4, date, jobs, spentRaw: '0', stopped: false };
+  const schedule: AutoInferenceDay = { budgetVersion: 5, date, jobs, spentRaw: '0', stopped: false };
   await saveTodaySchedule(schedule);
   return schedule;
 }
@@ -60,16 +63,6 @@ export async function getTodaySchedule(now = new Date()): Promise<AutoInferenceD
 export async function saveTodaySchedule(schedule: AutoInferenceDay): Promise<void> {
   await mkdir(dirname(statePath), { recursive: true });
   await writeFile(statePath, `${JSON.stringify(schedule, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-}
-
-export function nextLocalMorning(now = new Date()): Date {
-  return new Date(
-    now.getFullYear(),
-    now.getMonth(),
-    now.getDate() + 1,
-    Math.floor(startMinute / 60),
-    startMinute % 60,
-  );
 }
 
 export function localDateKey(now = new Date()): string {
@@ -92,17 +85,8 @@ export function randomPrompt(): string {
   return `${prompts[randomInt(prompts.length)]} Give a thorough, useful answer with clear sections, concrete examples, and practical detail. Aim to use the available response budget while staying focused and accurate.`;
 }
 
-function createJobs(date: string): AutoInferenceJob[] {
-  const count = randomInt(3, 6);
-  const minutes = new Set<number>();
-  while (minutes.size < count) minutes.add(randomInt(startMinute, endMinute));
-  const [year, month, day] = date.split('-').map(Number);
-  return [...minutes]
-    .sort((left, right) => left - right)
-    .map((minute) => ({
-      at: new Date(year!, month! - 1, day!, Math.floor(minute / 60), minute % 60).toISOString(),
-      status: 'pending',
-    }));
+function createJobs(_date: string): AutoInferenceJob[] {
+  return [{ at: new Date(Date.now() + 1000).toISOString(), status: 'pending' }];
 }
 
 function twoDigits(value: number): string {

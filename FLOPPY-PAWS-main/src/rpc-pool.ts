@@ -11,12 +11,20 @@ const fixedRpcCandidates = [
   'https://testnet.flop.network/',
   'wss://testnet.flop.network/',
   'https://flop-testnet-rpc.publicnode.com/',
+  'https://api-flop-testnet.n.dwellir.com/',
 ];
 const discoveryPages = [
   'https://flopagent.tech/rpc',
   'https://gridnode-ops.net/portal',
 ];
 const endpointProbeTimeoutMs = 8_000;
+const rpcFailureCooldownMs = 30_000;
+const rpcFailureUntil = new Map<string, number>();
+
+export function markTestnetRpcFailure(endpoint: string, cooldownMs = rpcFailureCooldownMs): void {
+  const normalized = normalizeEndpoint(endpoint);
+  if (normalized) rpcFailureUntil.set(normalized, Date.now() + cooldownMs);
+}
 
 export type HealthyTestnetRpc = {
   endpoint: string;
@@ -73,7 +81,7 @@ function isFlopTestnetRpc(value: string): boolean {
   const host = new URL(endpoint).hostname.toLowerCase();
   return host === 'testnet.flop.network'
     || host === 'flop-testnet-rpc.publicnode.com'
-    || (host === 'api-flop-testnet.n.dwellir.com' && new URL(endpoint).pathname.split('/').filter(Boolean).length > 0)
+    || host === 'api-flop-testnet.n.dwellir.com'
     || (host.includes('gridnode-ops.net') && /rpc|testnet/i.test(`${host}${new URL(endpoint).pathname}`))
     || (host.includes('flop') && (host.includes('rpc') || host.includes('rubynodes')));
 }
@@ -176,7 +184,11 @@ export async function probeTestnetRpcEndpoint(endpoint: string): Promise<Healthy
 export async function selectHealthyTestnetRpc(excluded: ReadonlySet<string> = new Set()): Promise<HealthyTestnetRpc> {
   const profile = getFlopNetworkProfile('testnet');
   if (!profile.expectedGenesisHash) throw new Error('The Testnet profile has no pinned genesis hash.');
-  const candidates = (await getTestnetRpcCandidates()).filter((endpoint) => !excluded.has(endpoint));
+  const now = Date.now();
+  for (const [endpoint, until] of rpcFailureUntil) if (until <= now) rpcFailureUntil.delete(endpoint);
+  const candidates = (await getTestnetRpcCandidates()).filter((endpoint) => (
+    !excluded.has(endpoint) && (rpcFailureUntil.get(endpoint) ?? 0) <= now
+  ));
   const outcomes = await Promise.allSettled(candidates.map((endpoint) => probeEndpoint(endpoint, profile.expectedGenesisHash!)));
   const healthy = outcomes.flatMap((outcome) => outcome.status === 'fulfilled' ? [outcome.value] : []);
   if (healthy.length === 0) {

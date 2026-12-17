@@ -10,7 +10,7 @@ import { discoverTestnetBrokerModels, runTestnetBrokerInference } from './broker
 import { inspectAgentIdentity } from './did.js';
 import { accountBalance, hasKeystore, networkStatus, quoteDirectMinerOpenFee, requestFaucet, runDirectMinerInference, selectFlopMeshTestnetMiner, selectTestnetMiner, walletAddress, type FeeQuotedTestnetMiner, type GatewayNetwork } from './flop.js';
 import { inferenceStats, recordInferenceFinished, recordInferenceSettled, recordInferenceStarted, recordInferenceStuck, unsettledInferenceReports } from './usage.js';
-import { getTodaySchedule, localDateKey, nextLocalMorning, randomPrompt, saveTodaySchedule, type AutoInferenceDay } from './auto-infer-scheduler.js';
+import { getTodaySchedule, localDateKey, randomPrompt, saveTodaySchedule, type AutoInferenceDay } from './auto-infer-scheduler.js';
 import { FeeMultiplierSpikeError, formatFeeMultiplier, MAX_FEE_MULTIPLIER_RAW, selectHealthyTestnetRpc, selectTestnetRpcEndpoint } from './rpc-pool.js';
 import { recoverExpiredTestnetChannels, scanExpiredTestnetChannels, type RecoveryRunResult } from './recovery.js';
 import { awardWorkerPoints, awardWorkerPointsOnce, INFERENCE_ROLE, RECOVERY_ROLE, workerScoreSummary, withWalletTransactionLock } from './roles.js';
@@ -103,6 +103,7 @@ type PendingFaucetRetry = {
   awaitingApproval: boolean;
   stopRequested?: boolean;
   requestInProgress?: boolean;
+  autoResume?: { jobIndex: number; prompt: string };
   timer?: NodeJS.Timeout;
 };
 let pendingFaucetRetry: PendingFaucetRetry | undefined;
@@ -123,6 +124,7 @@ let autoInferenceTimer: NodeJS.Timeout | undefined;
 let autoInferenceRunning = false;
 const perAutoInferenceSpendCapFlop = '4';
 const perAutoInferenceSpendCapRaw = 4_000_000_000_000_000_000n;
+const autoInferenceFeeReserveRaw = 3_000_000_000_000_000_000n;
 const autoInferenceFeeCeilingRaw = flopToRaw(config.FLOP_AUTO_INFER_MAX_FEE_MULTIPLIER.trim().replace(/x$/i, ''));
 const paidFeeSafetyMarginPercent = 25n;
 const paidFeeSafetyMarginDivisor = 100n;
@@ -428,28 +430,25 @@ async function armAutoInference(announce = false): Promise<void> {
     await notifyAutoInference('A scheduled session was interrupted by a bot restart and may have reached the chain. It was not resubmitted. Automatic inference stopped for today; inspect the wallet and channel before retrying manually.');
     return;
   }
+  if (schedule.stopped && ['daily_cap', 'session_cap', 'schedule_migration', 'spend_limit_migration'].includes(schedule.stoppedReason ?? '')) {
+    schedule.stopped = false;
+    delete schedule.stoppedReason;
+    if (!schedule.jobs.some((job) => job.status === 'pending' || job.status === 'running')) {
+      schedule.jobs.push({ at: new Date(Date.now() + 1000).toISOString(), status: 'pending' });
+    }
+    await saveTodaySchedule(schedule);
+  }
   if (schedule.stopped) {
     if (schedule.stoppedReason === 'schedule_migration') {
-      if (announce) {
-        await notifyAutoInference('Automatic inference is paused for today while the saved schedule is updated. The new schedule will use this machine’s local time starting tomorrow.');
-      }
-      const nextRun = nextLocalMorning();
-      autoInferenceTimer = setTimeout(() => { void armAutoInference(); }, Math.max(1000, nextRun.getTime() - Date.now()));
-      autoInferenceTimer.unref();
+      schedule.stopped = false;
+      delete schedule.stoppedReason;
+      await saveTodaySchedule(schedule);
+    } else {
+      return;
     }
-    return;
   }
 
   const now = Date.now();
-  let skippedMissedJobs = 0;
-  for (const job of schedule.jobs) {
-    if (job.status === 'pending' && Date.parse(job.at) <= now) {
-      job.status = 'skipped';
-      skippedMissedJobs += 1;
-    }
-  }
-  if (skippedMissedJobs > 0) await saveTodaySchedule(schedule);
-
   const nextJobIndex = schedule.jobs.findIndex((job) => job.status === 'pending');
   if (nextJobIndex < 0) {
     schedule.jobs.push({ at: new Date(Date.now() + 1000).toISOString(), status: 'pending' });
@@ -460,9 +459,7 @@ async function armAutoInference(announce = false): Promise<void> {
   }
 
   if (announce) {
-    const times = schedule.jobs.filter((job) => job.status === 'pending')
-      .map((job) => new Date(job.at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }));
-    await notifyAutoInference(`Continuous automatic Testnet inference is enabled. ${times.length} run(s) remain in today's queue; each inference uses up to ${perAutoInferenceSpendCapFlop} FLOP escrow plus network fees. There is no daily spend cap.`);
+    await notifyAutoInference(`Continuous automatic Testnet inference is enabled around the clock with no daily run cap. Each session uses up to ${perAutoInferenceSpendCapFlop} FLOP escrow plus network fees, and keeps at least 3 FLOP free as a fee reserve.`);
   }
 
   const delay = Date.parse(schedule.jobs[nextJobIndex]!.at) - Date.now();
@@ -527,14 +524,24 @@ async function runScheduledAutoInference(jobIndex: number, promptOverride?: stri
     const onChain = await scanExpiredTestnetChannels();
     address = await walletAddress();
     if (address !== onChain.wallet) throw new Error(`Inference signer ${address} does not match recovery signer ${onChain.wallet}.`);
+    balance = await accountBalance(address, 'testnet');
+    const currentFreeRaw = BigInt(balance.free);
+    if (currentFreeRaw <= autoInferenceFeeReserveRaw) {
+      schedule.stopped = true;
+      schedule.stoppedReason = 'low_balance';
+      job.status = 'pending';
+      await saveTodaySchedule(schedule);
+      busy = false;
+      await notifyAutoInference(`Automatic inference paused: wallet free balance is ${rawToFlop(currentFreeRaw)} FLOP, at the 3 FLOP fee reserve. Add funds, then use /resume to continue.`);
+      return;
+    }
     const openChannels = onChain.channels.filter(({ state }) => state === 'Open' || state === 'PendingAck');
     if (openChannels.length >= config.FLOP_MAX_OPEN_CHANNELS) {
-      schedule.stopped = true;
-      schedule.stoppedReason = 'unresolved';
-      job.status = 'skipped';
+      job.at = new Date(Date.now() + 5 * 60_000).toISOString();
       await saveTodaySchedule(schedule);
-      await notifyAutoInference(`Automatic inference stopped at the ${config.FLOP_MAX_OPEN_CHANNELS} open-channel limit (${openChannels.length} currently open). Inspect or recover existing channels first.`);
+      await notifyAutoInference(`Automatic inference is waiting at the ${config.FLOP_MAX_OPEN_CHANNELS} open-channel limit (${openChannels.length} currently open). It will check again in 5 minutes.`);
       busy = false;
+      await armAutoInference();
       return;
     }
     miner = await selectTestnetMiner(perAutoInferenceSpendCapFlop, perAutoInferenceSpendCapFlop, prompt);
@@ -542,42 +549,38 @@ async function runScheduledAutoInference(jobIndex: number, promptOverride?: stri
     const estimatedFeeRaw = BigInt(miner.estimatedOpenFeeRaw);
     const sessionSpendRaw = escrowRaw + estimatedFeeRaw;
     if (sessionSpendRaw > perAutoInferenceSpendCapRaw) {
-      schedule.stopped = true;
-      schedule.stoppedReason = 'session_cap';
-      job.status = 'skipped';
+      job.at = new Date(Date.now() + 5 * 60_000).toISOString();
       await saveTodaySchedule(schedule);
-      await notifyAutoInference(`Automatic inference stopped for today: the selected escrow and estimated network fee exceed the ${perAutoInferenceSpendCapFlop} FLOP per-session all-in limit.`);
+      await notifyAutoInference(`Automatic inference is waiting because the selected escrow and estimated network fee exceed the ${perAutoInferenceSpendCapFlop} FLOP per-session limit. It will check again in 5 minutes.`);
       busy = false;
+      await armAutoInference();
       return;
     }
-    balance = await accountBalance(address, 'testnet');
   } catch (error) {
-    schedule.stopped = true;
-    schedule.stoppedReason = 'balance_check_failed';
-    job.status = 'skipped';
+    job.at = new Date(Date.now() + 5 * 60_000).toISOString();
     await saveTodaySchedule(schedule);
-    await notifyAutoInference(`Automatic inference stopped for today because wallet or offer-based miner selection failed: ${message(error)}`);
+    console.warn(`Automatic inference preflight failed; retrying in 5 minutes: ${message(error)}`);
     busy = false;
+    await armAutoInference();
     return;
   }
 
   const freeRaw = BigInt(balance.free);
   const feeEstimateRaw = BigInt(miner.estimatedOpenFeeRaw);
-  const requiredRaw = requiredPaidBalance(escrowRaw, feeEstimateRaw);
+  const requiredRaw = requiredPaidBalance(escrowRaw, feeEstimateRaw) + autoInferenceFeeReserveRaw;
   if (freeRaw < requiredRaw) {
     busy = false;
     const claimNonce = Date.now().toString();
     faucetBusy = true;
     try {
-      await notifyAutoInference(`Wallet balance is low (${rawToFlop(freeRaw)} FLOP). Automatically requesting a fresh Testnet faucet grant before continuing inference.`);
+      await notifyAutoInference(`Wallet balance is low (${rawToFlop(freeRaw)} FLOP). Requesting a Testnet faucet grant before continuing inference.`);
       const result = await requestFaucet(address, 'testnet', claimNonce);
       if (result.finalized !== true) {
         schedule.stopped = true;
         schedule.stoppedReason = 'unresolved';
         job.status = 'skipped';
         await saveTodaySchedule(schedule);
-        await queueFaucetReconciliation(config.TELEGRAM_OWNER_ID, address, result.nonce?.toString() ?? claimNonce, 'testnet', 'Faucet response was not finalized.', 'unknown');
-        faucetBusy = false;
+        await queueFaucetReconciliation(config.TELEGRAM_OWNER_ID, address, claimNonce, 'testnet', 'Faucet response was not finalized.', 'unknown', 300, { jobIndex, prompt });
         return;
       }
       await notifyAutoInference(`Automatic faucet claim completed. ${faucetResultMessage(result)} Continuing the queued inference shortly.`);
@@ -589,35 +592,35 @@ async function runScheduledAutoInference(jobIndex: number, promptOverride?: stri
       autoInferenceTimer.unref();
       faucetBusy = false;
     } catch (error) {
-      if (error instanceof FeeMultiplierSpikeError && config.TELEGRAM_OWNER_ID) {
-        await askFeeMultiplierOverride({ chat: { id: config.TELEGRAM_OWNER_ID } } as Context, {
-          kind: 'faucet', chatId: config.TELEGRAM_OWNER_ID, address, nonce: claimNonce, network: 'testnet',
-          endpoint: error.endpoint, multiplierRaw: error.multiplierRaw.toString(), autoResume: { jobIndex, prompt },
-        });
-        return;
-      }
-      faucetBusy = false;
       const output = errorOutput(error);
-      const nonce = extractFaucetNonce(output) ?? claimNonce;
-      if (/FAUCET_OUTCOME_UNKNOWN|outcome unknown|processing/i.test(output) && config.TELEGRAM_OWNER_ID) {
+      const cliError = extractCliError(output);
+      const processError = error && typeof error === 'object'
+        ? error as Error & { code?: unknown; signal?: unknown }
+        : undefined;
+      const unknown = cliError?.code === 'FAUCET_OUTCOME_UNKNOWN' || processError?.code === null || typeof processError?.signal === 'string';
+      if (unknown || isTransientFaucetFailure(error, cliError, output)) {
         schedule.stopped = true;
         schedule.stoppedReason = 'unresolved';
         job.status = 'skipped';
         await saveTodaySchedule(schedule);
-        await queueFaucetReconciliation(config.TELEGRAM_OWNER_ID, address, nonce, 'testnet', message(error), 'unknown');
+        await queueFaucetReconciliation(
+          config.TELEGRAM_OWNER_ID, address, claimNonce, 'testnet', message(error), unknown ? 'unknown' : 'refused',
+          unknown ? 300 : nextFaucetRetryDelay(0, cliError, output), { jobIndex, prompt },
+        );
       } else {
+        faucetBusy = false;
         schedule.stopped = true;
         schedule.stoppedReason = 'low_balance';
         job.status = 'skipped';
         await saveTodaySchedule(schedule);
-        await notifyAutoInference(`Automatic faucet claim failed; inference is paused until the faucet result is checked or funds arrive. ${message(error)}`);
+        await notifyAutoInference(`${isHardFaucetStop(cliError, output) ? 'Automatic faucet claim stopped on a terminal faucet limit or eligibility/spend requirement' : 'Automatic faucet claim stopped on a non-retryable local error'}; inference is paused. ${message(error)}`);
       }
     }
     return;
   }
 
-  // Reserve the day's budget before starting. A crash or unknown result must not
-  // cause the same paid session slot to be submitted twice after restart.
+  // Persist this session before starting so a crash cannot cause an ambiguous
+  // paid request to be submitted twice after restart.
   schedule.spentRaw = (BigInt(schedule.spentRaw) + escrowRaw + feeEstimateRaw).toString();
   job.status = 'running';
   try {
@@ -636,7 +639,7 @@ async function runScheduledAutoInference(jobIndex: number, promptOverride?: stri
   let preservePendingJob = false;
   try {
     activityId = await recordInferenceStarted('paid-offer-auto', miner.model);
-    await notifyAutoInference(`Scheduled paid Testnet inference starting via signed offer. Selected miner: ${miner.miner} via ${miner.source}. Escrow: ${miner.maxFlop} FLOP plus fees. Prompt: ${prompt}`);
+    console.info(`Scheduled paid Testnet inference starting: miner=${miner.miner} model=${miner.model} escrow=${miner.maxFlop} FLOP.`);
     const result = await withWalletTransactionLock(() => runDirectMinerInference(prompt, miner, undefined, feeOverrideRaw));
     channel = result.channel;
     settleTx = result.settle_tx;
@@ -646,7 +649,12 @@ async function runScheduledAutoInference(jobIndex: number, promptOverride?: stri
       schedule.stopped = true;
       schedule.stoppedReason = 'unresolved';
     }
-    await notifyAutoInference(`Scheduled paid Testnet inference ${outcome === 'settled' ? 'settled' : 'has an unresolved settlement; no retry will be submitted'} via signed offer.\n${result.reply?.slice(0, 1800) ?? 'No reply text returned.'}\nMiner: ${result.miner ?? miner.miner}${channel ? `\nChannel: ${channel}` : ''}${settleTx ? `\nSettlement: ${settleTx}` : ''}${outcome === 'pending' ? '\nAutomatic inference is stopped for today. Inspect the channel before retrying.' : ''}`);
+    if (outcome === 'settled') {
+      console.info(`Scheduled paid Testnet inference settled: miner=${result.miner ?? miner.miner} channel=${channel ?? 'unknown'} tx=${settleTx}.`);
+      await notifyAutoInference(`Automatic inference settled. Miner: ${result.miner ?? miner.miner}${channel ? `\nChannel: ${channel}` : ''}${settleTx ? `\nSettlement: ${settleTx}` : ''}`);
+    } else {
+      await notifyAutoInference(`Automatic inference has an unresolved settlement; no retry will be submitted. Inspect the channel before resuming.${channel ? `\nChannel: ${channel}` : ''}`);
+    }
   } catch (error) {
     failure = message(error);
     await awardWorkerPoints(address, /duplicate|already exists/i.test(failure) ? 'duplicate_channel' : 'failed_error', INFERENCE_ROLE, failure);
@@ -673,7 +681,14 @@ async function runScheduledAutoInference(jobIndex: number, promptOverride?: stri
       schedule.stopped = true;
       schedule.stoppedReason = 'dependency_update_required';
     } else {
-      await notifyAutoInference(`Scheduled wallet inference ${outcome === 'pending' ? 'may be unresolved; it will not be retried' : 'failed'}: ${failure}${outcome === 'pending' ? '\nAutomatic inference is stopped for today. Inspect the channel before retrying.' : ''}`);
+      if (outcome === 'pending') {
+        await notifyAutoInference(`Automatic inference may have an unresolved on-chain outcome and will not be retried to avoid a duplicate. Inspect the channel before resuming.\n${failure}`);
+      } else {
+        preservePendingJob = true;
+        job.status = 'pending';
+        job.at = new Date(Date.now() + 5 * 60_000).toISOString();
+        console.warn(`Scheduled wallet inference failed; retrying in 5 minutes: ${failure}`);
+      }
     }
   } finally {
     if (activityId) {
@@ -810,7 +825,7 @@ bot.command('resume', async (ctx) => {
         schedule.stopped = false;
         delete schedule.stoppedReason;
         await saveTodaySchedule(schedule);
-        autoStatus = ' Daily automatic inference is re-armed for its remaining time slots.';
+        autoStatus = ' Continuous automatic inference is re-armed around the clock while preserving the 3 FLOP fee reserve.';
       } else if (schedule.stopped) {
         autoStatus = ' The automatic schedule remains stopped for today because its previous outcome or limit needs attention.';
       }
@@ -908,40 +923,33 @@ bot.callbackQuery(/^faucet:confirm:(.+)$/, async (ctx) => {
     await ctx.reply(`Local signer is processing the claim for ${address}. The signing key and password stay on this machine.`);
     requestStarted = true;
     const result = await requestFaucet(address, selectedNetwork, requestNonce);
-    await ctx.reply(faucetResultMessage(result));
-    faucetBusy = false;
-  } catch (error) {
-    if (error instanceof FeeMultiplierSpikeError && address && ctx.chat) {
-      return askFeeMultiplierOverride(ctx, {
-        kind: 'faucet', chatId: ctx.chat.id, address, nonce: requestNonce,
-        network: selectedNetwork, endpoint: error.endpoint, multiplierRaw: error.multiplierRaw.toString(),
-      });
+    if (result.finalized === true) {
+      await ctx.reply(faucetResultMessage(result));
+      faucetBusy = false;
+    } else {
+      await queueFaucetReconciliation(ctx.chat!.id, address, requestNonce, selectedNetwork, 'Faucet submission was not finalized yet.', 'unknown');
     }
+  } catch (error) {
     const output = errorOutput(error);
     const cliError = extractCliError(output);
-    const nonce = extractFaucetNonce(output) ?? requestNonce;
     const processError = error && typeof error === 'object'
       ? error as Error & { code?: unknown; signal?: unknown }
       : undefined;
     const interrupted = processError?.code === null || typeof processError?.signal === 'string';
-    if (requestStarted && interrupted && address && ctx.chat) {
-      await queueFaucetReconciliation(ctx.chat.id, address, nonce, selectedNetwork, message(error), 'unknown');
+    if (requestStarted && (interrupted || cliError?.code === 'FAUCET_OUTCOME_UNKNOWN') && address && ctx.chat) {
+      await queueFaucetReconciliation(ctx.chat.id, address, requestNonce, selectedNetwork, message(error), 'unknown');
       return;
     }
-    if (cliError?.code === 'FAUCET_OUTCOME_UNKNOWN' && nonce && address && ctx.chat) {
-      await queueFaucetReconciliation(ctx.chat.id, address, nonce, selectedNetwork, message(error), 'unknown');
-    } else if (isQueueFullRefusal(cliError, output) && address && ctx.chat) {
-      const suppliedNextNonce = extractNextFaucetNonce(cliError, output);
-      const nextNonce = suppliedNextNonce
-        ? freshFaucetRetryNonce(requestNonce, suppliedNextNonce)
-        : undefined;
-      if (nextNonce) {
-        await queueFaucetReconciliation(ctx.chat.id, address, nextNonce, selectedNetwork, message(error), 'refused', extractFaucetRetryDelay(cliError, output));
-      } else {
-        await ctx.reply(`Faucet claim failed safely, but the response did not include a usable fresh nonce. Nothing was retried.\n${message(error)}`);
-        faucetBusy = false;
-      }
-    } else if (await offerCliSdkUpdate(error)) {
+    if (address && ctx.chat && isHardFaucetStop(cliError, output)) {
+      await ctx.reply(`Faucet claim stopped because the faucet reports a limit or eligibility requirement. The same nonce was not retried.\n${message(error)}`);
+      faucetBusy = false;
+      return;
+    }
+    if (requestStarted && address && ctx.chat && isTransientFaucetFailure(error, cliError, output)) {
+      await queueFaucetReconciliation(ctx.chat.id, address, requestNonce, selectedNetwork, message(error), 'refused', nextFaucetRetryDelay(0, cliError, output));
+      return;
+    }
+    if (await offerCliSdkUpdate(error)) {
       faucetBusy = false;
     } else {
       await ctx.reply(`Faucet claim failed: ${message(error)}`);
@@ -980,10 +988,19 @@ bot.callbackQuery(/^faucet:continue:(approve|cancel):(.+)$/, async (ctx) => {
     return ctx.reply('Background faucet retries were stopped before the first retry was scheduled.');
   }
   scheduleFaucetRetry(approved, 20);
-  await ctx.reply('Approved. Every 20 seconds I’ll submit a new faucet request with a fresh, higher nonce. I’ll use a higher nonce supplied by the CLI when available, and will not reuse a nonce after a confirmed queue-full refusal. If the CLI reports an unknown/processing outcome, I’ll reconcile that same request instead of submitting another. Send `/faucet stop` at any time to cancel.');
+  await ctx.reply(`Approved. I’ll retry the same faucet nonce ${approved.nonce} every 20 seconds until success or a terminal faucet limit. Send /faucet stop to cancel.`);
 });
 
-async function queueFaucetReconciliation(chatId: number, address: string, nonce: string, network: GatewayNetwork, detail: string, mode: 'unknown' | 'refused', delaySeconds = 300): Promise<void> {
+async function queueFaucetReconciliation(
+  chatId: number,
+  address: string,
+  nonce: string,
+  network: GatewayNetwork,
+  detail: string,
+  mode: 'unknown' | 'refused',
+  delaySeconds = mode === 'unknown' ? 300 : 20,
+  autoResume?: { jobIndex: number; prompt: string },
+): Promise<void> {
   if (pendingFaucetRetry) clearTimeout(pendingFaucetRetry.timer);
   const id = randomUUID();
   const delay = mode === 'unknown' ? 300 : Math.max(1, Math.min(delaySeconds, 3600));
@@ -997,15 +1014,16 @@ async function queueFaucetReconciliation(chatId: number, address: string, nonce:
     attempts: 0,
     mode,
     delaySeconds: delay,
-    keepTrying: false,
+    keepTrying: true,
     awaitingApproval: false,
+    ...(autoResume ? { autoResume } : {}),
     timer,
   };
   await persistFaucetRetry(pendingFaucetRetry);
   const notice = mode === 'unknown'
-    ? `${network} faucet result is unknown. I will reconcile the same claim in 5 minutes using nonce ${nonce} and the configured local keystore, for up to 10 attempts.`
-    : `${network} faucet queue is full; the CLI confirmed nothing was paid. I will submit a new request in ${delay} second(s) using fresh nonce ${nonce}, for up to 10 retries.`;
-  await bot.api.sendMessage(chatId, `${notice}${mode === 'refused' ? ' If the queue is still full after 10 retries, I will ask before continuing in the background.' : ''}\n${detail}`);
+    ? `${network} faucet result is unknown. I will reconcile the same claim with nonce ${nonce} in 5 minutes and keep checking until it finalizes or the faucet reports a terminal limit.`
+    : `${network} faucet hit a temporary fee, RPC, or busy-network issue. I will retry the same nonce ${nonce} in ${delay} second(s) until it succeeds or the faucet reports a terminal limit.`;
+  await bot.api.sendMessage(chatId, `${notice}${autoResume ? ' Automatic inference will resume after the grant finalizes.' : ''}\n${detail}`);
 }
 
 function scheduleFaucetRetry(pending: PendingFaucetRetry, delaySeconds: number): void {
@@ -1061,7 +1079,7 @@ async function askToContinueFaucetRetries(pending: PendingFaucetRetry, detail: s
 async function sendFaucetContinuationApproval(pending: PendingFaucetRetry, detail: string): Promise<void> {
   await bot.api.sendMessage(
     pending.chatId,
-    `The faucet queue is still full after 10 retries. The last response confirmed nothing was paid. Continue sending a new faucet request every 20 seconds, each with a fresh higher nonce? I will use a higher nonce supplied by the CLI when available and will not reuse a nonce after a confirmed queue-full refusal.${detail ? `\n${detail}` : ''}`,
+    `The faucet request is still temporarily unavailable. Continue retrying the same nonce ${pending.nonce} every 20 seconds until success or a terminal faucet limit?${detail ? `\n${detail}` : ''}`,
     {
       reply_markup: new InlineKeyboard()
         .text('Approve continued retries', `faucet:continue:approve:${pending.id}`)
@@ -1070,148 +1088,104 @@ async function sendFaucetContinuationApproval(pending: PendingFaucetRetry, detai
   );
 }
 
-async function reconcileFaucet(chatId: number, id: string, feeOverrideMultiplierRaw?: bigint): Promise<void> {
+async function resumeAutomaticInferenceAfterFaucet(autoResume: { jobIndex: number; prompt: string }): Promise<void> {
+  const schedule = await getTodaySchedule();
+  const job = schedule.jobs[autoResume.jobIndex];
+  if (!job || schedule.date !== localDateKey()) return;
+  schedule.stopped = false;
+  schedule.stoppedReason = undefined;
+  job.status = 'pending';
+  job.at = new Date(Date.now() + 1_000).toISOString();
+  await saveTodaySchedule(schedule);
+  autoInferenceTimer = setTimeout(() => { void runScheduledAutoInference(autoResume.jobIndex, autoResume.prompt); }, 1_000);
+  autoInferenceTimer.unref();
+}
+
+async function reconcileFaucet(chatId: number, id: string): Promise<void> {
   let pending = pendingFaucetRetry;
   if (!pending || pending.id !== id) return;
   pending.attempts += 1;
-  await persistFaucetRetry(pending);
   pending.requestInProgress = true;
+  await persistFaucetRetry(pending);
   try {
-    const result = await requestFaucet(pending.address, pending.network, pending.nonce, feeOverrideMultiplierRaw);
+    const result = await requestFaucet(pending.address, pending.network, pending.nonce);
+    if (result.finalized !== true) {
+      pending.mode = 'unknown';
+      pending.requestInProgress = false;
+      pending.delaySeconds = 300;
+      pendingFaucetRetry = pending;
+      await persistFaucetRetry(pending);
+      scheduleFaucetRetry(pending, 300);
+      if (pending.attempts === 1 || pending.attempts % 5 === 0) {
+        await bot.api.sendMessage(chatId, `Faucet nonce ${pending.nonce} is submitted but not finalized. I will keep reconciling this same nonce; no new claim nonce will be created.`);
+      }
+      return;
+    }
+    const autoResume = pending.autoResume;
     if (pendingFaucetRetry?.id === id) {
       pendingFaucetRetry = undefined;
       await clearPersistedFaucetRetry();
       faucetBusy = false;
     }
     await bot.api.sendMessage(chatId, faucetResultMessage(result));
+    if (autoResume) await resumeAutomaticInferenceAfterFaucet(autoResume);
   } catch (error) {
     if (pendingFaucetRetry?.id !== id) return;
     pending = pendingFaucetRetry;
     pending.requestInProgress = false;
-    if (error instanceof FeeMultiplierSpikeError) {
-      const awaitingFeeApproval: PendingFaucetRetry = {
-        ...pending,
-        keepTrying: false,
-        awaitingApproval: false,
-        timer: undefined,
-      };
-      pendingFaucetRetry = awaitingFeeApproval;
-      await persistFaucetRetry(awaitingFeeApproval);
-      const feeApprovalId = randomUUID();
-      pendingFeeOverride = {
-        id: feeApprovalId,
-        kind: 'faucet',
-        chatId,
-        address: awaitingFeeApproval.address,
-        nonce: awaitingFeeApproval.nonce,
-        network: awaitingFeeApproval.network,
-        endpoint: error.endpoint,
-        multiplierRaw: error.multiplierRaw.toString(),
-        retry: awaitingFeeApproval,
-      };
-      await bot.api.sendMessage(chatId, feeSpikeMessage(error.endpoint, error.multiplierRaw), {
-        reply_markup: feeSpikeKeyboard(feeApprovalId),
-      });
-      return;
-    }
-    const cliError = extractCliError(errorOutput(error));
     const output = errorOutput(error);
+    const cliError = extractCliError(output);
     if (cliError?.code === 'FAUCET_OUTCOME_UNKNOWN') {
-      if (pending.mode === 'unknown' && pending.attempts >= 10) {
-        const keepTrying = pending.keepTrying;
-        pendingFaucetRetry = undefined;
-        faucetBusy = false;
-        await clearPersistedFaucetRetry();
-        await bot.api.sendMessage(chatId, `Faucet outcome is still unknown after 10 reconciliation attempts. ${keepTrying ? 'Automatic requests have stopped; do not make a new claim until you check the wallet balance and transaction status.' : 'Automatic retries have stopped.'}\n${message(error)}`);
-        return;
+      pending.mode = 'unknown';
+      pending.delaySeconds = 300;
+      pendingFaucetRetry = pending;
+      await persistFaucetRetry(pending);
+      scheduleFaucetRetry(pending, 300);
+      if (pending.attempts === 1 || pending.attempts % 5 === 0) {
+        await bot.api.sendMessage(chatId, `Faucet outcome is unknown. I will keep reconciling nonce ${pending.nonce} in 5 minutes; no different nonce will be submitted.\n${message(error)}`);
       }
-      const timer = setTimeout(() => { void reconcileFaucet(chatId, id); }, 5 * 60 * 1000);
-      pendingFaucetRetry = { ...pending, attempts: pending.mode === 'unknown' ? pending.attempts : 0, mode: 'unknown', delaySeconds: 300, timer };
-      await persistFaucetRetry(pendingFaucetRetry);
-      await bot.api.sendMessage(chatId,
-        `Faucet claim is still unresolved. I will reconcile this same request with the same nonce in 5 minutes; no new claim will be submitted while its outcome is unknown.\n${message(error)}`,
-      );
       return;
     }
-    if (
-      cliError?.code === 'FAUCET_UNAVAILABLE'
-      && pending.keepTrying
-      && /before any claim was sent/i.test(output)
-    ) {
-      const retryNonce = freshFaucetRetryNonce(pending.nonce, pending.nonce);
-      if (!retryNonce) {
-        await stopFaucetContinuation();
-        await bot.api.sendMessage(chatId, `The faucet limits check failed before any claim was sent, and no higher nonce is available. I stopped without reusing the nonce.\n${message(error)}`);
-        return;
+    if (isHardFaucetStop(cliError, output)) {
+      const autoResume = pending.autoResume;
+      pendingFaucetRetry = undefined;
+      await clearPersistedFaucetRetry();
+      faucetBusy = false;
+      if (autoResume) {
+        const schedule = await getTodaySchedule();
+        const job = schedule.jobs[autoResume.jobIndex];
+        if (job) job.status = 'skipped';
+        schedule.stopped = true;
+        schedule.stoppedReason = 'low_balance';
+        await saveTodaySchedule(schedule);
       }
-      const retry: PendingFaucetRetry = {
-        ...pending,
-        nonce: retryNonce,
-        mode: 'refused',
-        awaitingApproval: false,
-        requestInProgress: false,
-        delaySeconds: 20,
-        timer: undefined,
-      };
-      pendingFaucetRetry = retry;
-      await persistFaucetRetry(retry);
-      scheduleFaucetRetry(retry, 20);
-      await bot.api.sendMessage(
-        chatId,
-        `The faucet limits check failed before any claim was sent. I will submit a new claim with fresh nonce ${retry.nonce} in 20 seconds; the previous claim was never sent.\n${message(error)}`,
-      );
+      await bot.api.sendMessage(chatId, `Faucet retry stopped because the faucet reports a terminal limit or eligibility/spend requirement. Nonce ${pending.nonce} was retained for all retries.\n${message(error)}`);
       return;
     }
-    if (isQueueFullRefusal(cliError, output)) {
-      const suppliedNextNonce = extractNextFaucetNonce(cliError, output);
-      const nextNonce = suppliedNextNonce
-        ? freshFaucetRetryNonce(pending.nonce, suppliedNextNonce)
-        : undefined;
-      if (!nextNonce) {
-        await stopFaucetContinuation();
-        await bot.api.sendMessage(chatId, `Faucet confirmed the request was refused because the queue is full, but no usable fresh nonce is available. I stopped without reusing a nonce.\n${message(error)}`);
-        return;
+    if (isTransientFaucetFailure(error, cliError, output)) {
+      pending.mode = 'refused';
+      pending.delaySeconds = nextFaucetRetryDelay(pending.attempts, cliError, output);
+      pendingFaucetRetry = pending;
+      await persistFaucetRetry(pending);
+      scheduleFaucetRetry(pending, pending.delaySeconds);
+      if (pending.attempts === 1 || pending.attempts % 5 === 0) {
+        await bot.api.sendMessage(chatId, `Faucet retry ${pending.attempts} hit a temporary fee, RPC, or busy-network error. I will retry the same nonce ${pending.nonce} in ${pending.delaySeconds} seconds.\n${message(error)}`);
       }
-
-      const nextAttempt: PendingFaucetRetry = {
-        ...pending,
-        nonce: nextNonce,
-        mode: 'refused',
-        awaitingApproval: false,
-        requestInProgress: false,
-        timer: undefined,
-      };
-      if (nextAttempt.stopRequested) {
-        await stopFaucetContinuation();
-        await bot.api.sendMessage(chatId, `Background retries stopped. The faucet confirmed nothing was paid, and I did not submit the next fresh nonce.\n${message(error)}`);
-        return;
-      }
-      if (nextAttempt.keepTrying) {
-        pendingFaucetRetry = nextAttempt;
-        if (nextAttempt.attempts % 5 === 0) {
-          await bot.api.sendMessage(chatId, `Background faucet retries are still queue-refused (attempt ${nextAttempt.attempts}). Nothing was paid; the next new request will use fresh nonce ${nextNonce} in 20 seconds.\n${message(error)}`);
-        }
-        await persistFaucetRetry(nextAttempt);
-        scheduleFaucetRetry(nextAttempt, 20);
-        return;
-      }
-      if (nextAttempt.attempts >= 10) {
-        pendingFaucetRetry = nextAttempt;
-        await askToContinueFaucetRetries(nextAttempt, message(error));
-        return;
-      }
-      const delay = Math.max(1, Math.min(extractFaucetRetryDelay(cliError, output), 3600));
-      nextAttempt.delaySeconds = delay;
-      pendingFaucetRetry = nextAttempt;
-      await persistFaucetRetry(nextAttempt);
-      scheduleFaucetRetry(nextAttempt, delay);
-      await bot.api.sendMessage(chatId, `Faucet queue is still full (retry ${nextAttempt.attempts} of 10). Nothing was paid. I will submit a new request using fresh nonce ${nextNonce} in ${delay} second(s).\n${message(error)}`);
       return;
     }
+    const autoResume = pending.autoResume;
     pendingFaucetRetry = undefined;
     await clearPersistedFaucetRetry();
     faucetBusy = false;
-    await bot.api.sendMessage(chatId, `Faucet reconciliation stopped: ${message(error)}\nNo new nonce was generated. Check this result before starting another claim.`);
+    if (autoResume) {
+      const schedule = await getTodaySchedule();
+      const job = schedule.jobs[autoResume.jobIndex];
+      if (job) job.status = 'skipped';
+      schedule.stopped = true;
+      schedule.stoppedReason = 'low_balance';
+      await saveTodaySchedule(schedule);
+    }
+    await bot.api.sendMessage(chatId, `Faucet retry stopped on a non-retryable local or request error. Nonce ${pending.nonce} was not changed.\n${message(error)}`);
   }
 }
 
@@ -1231,6 +1205,7 @@ async function persistFaucetRetry(pending: NonNullable<typeof pendingFaucetRetry
     keepTrying: pending.keepTrying,
     awaitingApproval: pending.awaitingApproval,
     stopRequested: pending.stopRequested === true,
+    ...(pending.autoResume ? { autoResume: pending.autoResume } : {}),
   }), {
     encoding: 'utf8',
     mode: 0o600,
@@ -1257,6 +1232,7 @@ async function resumeFaucetReconciliation(): Promise<void> {
       keepTrying?: unknown;
       awaitingApproval?: unknown;
       stopRequested?: unknown;
+      autoResume?: unknown;
     };
     const savedNetwork = saved.network ?? 'testnet';
     if (typeof saved.id !== 'string' || typeof saved.address !== 'string' || typeof saved.nonce !== 'string'
@@ -1272,11 +1248,16 @@ async function resumeFaucetReconciliation(): Promise<void> {
     const mode = saved.mode;
     const keepTrying = saved.keepTrying === true;
     const awaitingApproval = saved.awaitingApproval === true;
-    if ((mode === 'unknown' && saved.attempts >= 10) || (awaitingApproval && (keepTrying || mode !== 'refused'))) {
+    const autoResume = saved.autoResume && typeof saved.autoResume === 'object'
+      ? saved.autoResume as { jobIndex?: unknown; prompt?: unknown }
+      : undefined;
+    if ((saved.autoResume !== undefined && (!autoResume || typeof autoResume.jobIndex !== 'number'
+      || !Number.isSafeInteger(autoResume.jobIndex) || typeof autoResume.prompt !== 'string'))
+      || (awaitingApproval && mode !== 'refused')) {
       throw new Error('Saved faucet continuation state is inconsistent.');
     }
     faucetBusy = true;
-    const delaySeconds = awaitingApproval ? 0
+    const delaySeconds = awaitingApproval ? 20
       : mode === 'unknown' ? 300
         : keepTrying ? 20
           : typeof saved.delaySeconds === 'number' ? Math.max(1, Math.min(saved.delaySeconds, 3600)) : 1;
@@ -1289,20 +1270,15 @@ async function resumeFaucetReconciliation(): Promise<void> {
       attempts: saved.attempts,
       mode,
       delaySeconds,
-      keepTrying,
-      awaitingApproval,
+      keepTrying: keepTrying || awaitingApproval,
+      awaitingApproval: false,
       stopRequested: saved.stopRequested === true,
+      ...(autoResume ? { autoResume: { jobIndex: autoResume.jobIndex as number, prompt: autoResume.prompt as string } } : {}),
     };
     pendingFaucetRetry = restored;
-    if (awaitingApproval) {
-      await sendFaucetContinuationApproval(restored, 'The bot restarted before you responded.');
-      console.log(`Restored faucet continuation approval prompt for ${savedNetwork}.`);
-      return;
-    }
+    if (awaitingApproval) await persistFaucetRetry(restored);
     scheduleFaucetRetry(restored, delaySeconds);
-    console.log(keepTrying
-      ? `Resuming approved faucet retries on ${savedNetwork} with the next supplied nonce ${saved.nonce}.`
-      : `Resuming unresolved ${savedNetwork} faucet reconciliation with the same nonce ${saved.nonce}.`);
+    console.log(`Resuming ${savedNetwork} faucet retries with the same nonce ${saved.nonce}.`);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
       console.error(`Could not resume faucet reconciliation: ${message(error)}`);
@@ -1326,40 +1302,29 @@ function errorOutput(error: unknown): string {
     .join('\n');
 }
 
-function extractFaucetNonce(output: string): string | undefined {
-  const structured = extractCliError(output) as ({ nonce?: unknown } & ReturnType<typeof extractCliError>) | undefined;
-  if (typeof structured?.nonce === 'number' && Number.isSafeInteger(structured.nonce)) return String(structured.nonce);
-  if (typeof structured?.nonce === 'string' && /^\d+$/.test(structured.nonce)) return structured.nonce;
-  const match = output.match(/\bnonce\s*[:=]?\s*(\d{10,})/i);
-  return match?.[1];
+function isHardFaucetStop(cliError: ReturnType<typeof extractCliError>, output: string): boolean {
+  const reason = String(cliError?.reason ?? '').toLowerCase();
+  const code = cliError?.code?.toUpperCase();
+  if (code === 'RATE_LIMITED' && (reason === 'ip_limit' || /ip.{0,30}(?:limit|cap)|(?:limit|cap).{0,30}ip/i.test(output))) return true;
+  if (code === 'FAUCET_REFUSED' && cliError?.retryable !== true) return true;
+  if (/^(?:ip_limit|wallet_limit|minimum_spend|inference_spend_required|not_eligible)$/.test(reason)) return true;
+  return /(?:ip.{0,30}(?:limit|cap)|(?:limit|cap).{0,30}ip|wallet.{0,30}(?:limit|cap|not eligible|ineligible)|(?:limit|cap).{0,30}wallet|wallet.{0,30}rolling 24.hour|minimum spend|settled inference.{0,30}(?:required|minimum)|spend.{0,30}(?:required|minimum)|not eligible|no more grants|grant limit)/i.test(output);
 }
 
-function isQueueFullRefusal(cliError: ReturnType<typeof extractCliError>, output: string): boolean {
-  if (cliError?.code !== 'FAUCET_REFUSED' || cliError.retryable !== true) return false;
-  const reason = (cliError as typeof cliError & { reason?: unknown })?.reason;
-  return reason === 'faucet_busy' || /reason\s+faucet_busy/i.test(output);
+function isTransientFaucetFailure(error: unknown, cliError: ReturnType<typeof extractCliError>, output: string): boolean {
+  if (isHardFaucetStop(cliError, output)) return false;
+  if (error instanceof FeeMultiplierSpikeError || cliError?.code === 'FAUCET_OUTCOME_UNKNOWN') return true;
+  if (cliError?.retryable === true) return true;
+  return /(?:fee multiplier|transaction fee|rpc|http\s*(?:429|5\d\d)|rate limit|too many requests|network|busy|queue|timeout|timed out|econnreset|econnrefused|etimedout|ehostunreach|enetunreach|service unavailable|fetch failed|outcome unknown|process.*(?:terminated|interrupted|killed))/i.test(output);
 }
 
-function extractNextFaucetNonce(cliError: ReturnType<typeof extractCliError>, output: string): string | undefined {
-  const next = cliError?.next;
-  const match = (typeof next === 'string' ? next : '').match(/--nonce\s+["']?(\d{10,})/i)
-    ?? output.match(/Next:\s*[^\r\n]*?--nonce\s+["']?(\d{10,})/i);
-  return match?.[1];
-}
-
-function freshFaucetRetryNonce(currentNonce: string, suggestedNonce: string): string | undefined {
-  if (!/^\d+$/.test(currentNonce) || !/^\d+$/.test(suggestedNonce)) return undefined;
-  const current = BigInt(currentNonce);
-  const suggested = BigInt(suggestedNonce);
-  const next = (suggested > current ? suggested : current + 1n).toString();
-  return next.length <= 19 ? next : undefined;
-}
-
-function extractFaucetRetryDelay(cliError: ReturnType<typeof extractCliError>, output: string): number {
+function nextFaucetRetryDelay(attempts: number, cliError: ReturnType<typeof extractCliError>, output: string): number {
   const raw = (cliError as typeof cliError & { retryAfterSeconds?: unknown })?.retryAfterSeconds;
-  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) return Math.ceil(raw);
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return Math.min(Math.ceil(raw), 3600);
   const match = output.match(/retry\s+(?:after|in)\s+(\d+)\s*(?:s|sec(?:ond)?s?)?/i);
-  return match ? Number(match[1]) : 1;
+  if (match) return Math.max(1, Math.min(Number(match[1]), 3600));
+  const exponent = Math.min(4, Math.max(0, Math.floor(attempts / 5)));
+  return Math.min(20 * (2 ** exponent), 300);
 }
 
 bot.command('recover', async (ctx) => {
@@ -1737,7 +1702,7 @@ bot.callbackQuery(/^fee-override:(proceed|cancel):(.+)$/, async (ctx) => {
   if (pending.retry) {
     pendingFaucetRetry = pending.retry;
     await persistFaucetRetry(pending.retry);
-    await reconcileFaucet(pending.chatId, pending.retry.id, approvedRaw);
+    await reconcileFaucet(pending.chatId, pending.retry.id);
     return;
   }
   try {

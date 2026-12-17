@@ -8,7 +8,7 @@ import { u8aToHex } from '@polkadot/util';
 import { cryptoWaitReady, decodeAddress } from '@polkadot/util-crypto';
 import { config } from './config.js';
 import { directOfferEscrowBufferRaw, getFlopMeshTestnetMiners, pickTestnetMiner, TESTNET_DIRECT_MODEL, TESTNET_DIRECT_MODELS, type PickedTestnetMiner } from './miner-picker.js';
-import { assertFeeMultiplierWithinLimit, FeeMultiplierSpikeError, MAX_FEE_MULTIPLIER_RAW, probeTestnetRpcEndpoint, selectHealthyTestnetRpc, type HealthyTestnetRpc } from './rpc-pool.js';
+import { assertFeeMultiplierWithinLimit, FeeMultiplierSpikeError, markTestnetRpcFailure, MAX_FEE_MULTIPLIER_RAW, probeTestnetRpcEndpoint, selectHealthyTestnetRpc, type HealthyTestnetRpc } from './rpc-pool.js';
 
 const execFileAsync = promisify(execFile);
 const flopScale = 10n ** 18n;
@@ -67,7 +67,7 @@ async function withTestnetApi<T>(
   for (let attempt = 1; attempt <= 4; attempt += 1) {
     let selected: HealthyTestnetRpc | undefined;
     try {
-      if (preferredEndpoint) {
+      if (preferredEndpoint && attempt === 1) {
         const api = await connectFlopApi(preferredEndpoint, undefined, { expectedGenesisHash, timeoutMs: config.FLOP_RPC_TIMEOUT_MS });
         selected = { endpoint: preferredEndpoint, latencyMs: 0, finalizedBlock: 0n, feeMultiplierRaw: 0n, api, disconnect: () => api.disconnect() };
       } else {
@@ -77,9 +77,10 @@ async function withTestnetApi<T>(
     } catch (error) {
       // A pool-selection error means no RPC was selected at all; it is not a
       // failed read from an endpoint and should not be retried as "unknown".
-      if (preferredEndpoint || !selected || !isRetryableReadError(error)) throw error;
-      const failedEndpoint = selected?.endpoint ?? 'unknown endpoint';
+      const failedEndpoint = selected?.endpoint ?? (preferredEndpoint && attempt === 1 ? preferredEndpoint : undefined);
+      if (!failedEndpoint || !isRetryableReadError(error)) throw error;
       excluded.add(failedEndpoint);
+      markTestnetRpcFailure(failedEndpoint);
       failures.push(`${failedEndpoint}: ${errorMessage(error)}`);
       if (attempt < 4) {
         console.warn(`Read failed on ${failedEndpoint}; removing it from this run and selecting another healthy Testnet RPC.`);
@@ -131,6 +132,7 @@ async function execute(
     } catch (error) {
       if (!allowRpcFallback || !isRpcConnectionError(error) || !rpc) throw error;
       excluded.add(rpc);
+      markTestnetRpcFailure(rpc);
       failures.push(`${rpc}: ${cliErrorDetails(error)}`);
       if (attempt < attempts) {
         console.warn(`Read failed on ${rpc}; removing it from this run and selecting another healthy Testnet RPC.`);
@@ -707,6 +709,9 @@ export async function requestFaucet(address: string, network: GatewayNetwork, no
       'faucet', 'request', address,
       ...(nonce ? ['--nonce', nonce] : []),
     ], 180_000, false, selection.endpoint);
+  } catch (error) {
+    if (isRpcConnectionError(error)) markTestnetRpcFailure(selection.endpoint);
+    throw error;
   } finally {
     await selection.disconnect();
   }
@@ -747,9 +752,18 @@ export async function runDirectMinerInference(
   rpcEndpoint?: string,
   feeOverrideMultiplierRaw?: bigint,
 ): Promise<DirectMinerResult> {
-  let selection = rpcEndpoint
-    ? await probeTestnetRpcEndpoint(rpcEndpoint)
-    : await selectHealthyTestnetRpc();
+  let selection: HealthyTestnetRpc;
+  if (rpcEndpoint) {
+    try {
+      selection = await probeTestnetRpcEndpoint(rpcEndpoint);
+    } catch (error) {
+      if (!isRpcConnectionError(error)) throw error;
+      markTestnetRpcFailure(rpcEndpoint);
+      selection = await selectHealthyTestnetRpc(new Set([rpcEndpoint]));
+    }
+  } else {
+    selection = await selectHealthyTestnetRpc();
+  }
   let client: FlopClient | undefined;
   try {
     if (feeOverrideMultiplierRaw === undefined) assertFeeMultiplierWithinLimit(selection);
@@ -847,6 +861,7 @@ export async function runDirectMinerInference(
         maxFeeMultiplierRaw: feeOverrideMultiplierRaw ?? MAX_FEE_MULTIPLIER_RAW,
       });
     } catch (error) {
+      if (isRetryableRpcReadFailure(error)) markTestnetRpcFailure(selection.endpoint);
       if (error && typeof error === 'object' && Reflect.get(error, 'name') === 'FeeMultiplierExceededError') {
         const multiplierRaw = BigInt(String(Reflect.get(error, 'multiplierRaw')));
         throw new FeeMultiplierSpikeError({ ...selection, feeMultiplierRaw: multiplierRaw });
