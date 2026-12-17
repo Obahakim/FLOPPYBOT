@@ -2,7 +2,8 @@ import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { computeChannel, connectFlopApi, FlopClient, getFlopNetworkProfile, OnChainModelRegistry, readMeasuredRoot, runDirectSession } from '@flop-labs/sdk';
+import type { ApiPromise as FlopApi } from '@polkadot/api';
+import { computeChannel, FlopClient, getFlopNetworkProfile, OnChainModelRegistry, readMeasuredRoot, runDirectSession } from '@flop-labs/sdk';
 import { Keyring } from '@polkadot/keyring';
 import { u8aToHex } from '@polkadot/util';
 import { cryptoWaitReady, decodeAddress } from '@polkadot/util-crypto';
@@ -26,7 +27,7 @@ function isRpcConnectionError(error: unknown): boolean {
     Reflect.get(error, 'stderr'),
     Reflect.get(error, 'stdout'),
   ].filter((value): value is string => typeof value === 'string').join('\n');
-  return /RPC unreachable|unable to initialize the API|unable to retrieve header|header was not found in the database|api called for an unknown block|unknown block|failed HTTP request|\[429\]|too many requests|ErrorEvent|disconnected from|could not connect|timed out|timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH/i.test(details);
+  return /RPC unreachable|unable to initialize the API|unable to retrieve header|header was not found in the database|api called for an unknown block|unknown block|failed HTTP request|\[(?:403|429)\]|\b403\b|forbidden|too many requests|ErrorEvent|disconnected from|could not connect|timed out|timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH/i.test(details);
 }
 
 function isRetryableReadError(error: unknown): boolean {
@@ -59,7 +60,7 @@ function cliErrorDetails(error: unknown): string {
 
 async function withTestnetApi<T>(
   expectedGenesisHash: string,
-  operation: (api: Awaited<ReturnType<typeof connectFlopApi>>) => Promise<T>,
+  operation: (api: FlopApi) => Promise<T>,
   preferredEndpoint?: string,
 ): Promise<T> {
   const failures: string[] = [];
@@ -68,8 +69,7 @@ async function withTestnetApi<T>(
     let selected: HealthyTestnetRpc | undefined;
     try {
       if (preferredEndpoint && attempt === 1) {
-        const api = await connectFlopApi(preferredEndpoint, undefined, { expectedGenesisHash, timeoutMs: config.FLOP_RPC_TIMEOUT_MS });
-        selected = { endpoint: preferredEndpoint, latencyMs: 0, finalizedBlock: 0n, feeMultiplierRaw: 0n, api, disconnect: () => api.disconnect() };
+        selected = await probeTestnetRpcEndpoint(preferredEndpoint, expectedGenesisHash);
       } else {
         selected = await selectHealthyTestnetRpc(excluded);
       }
@@ -80,7 +80,7 @@ async function withTestnetApi<T>(
       const failedEndpoint = selected?.endpoint ?? (preferredEndpoint && attempt === 1 ? preferredEndpoint : undefined);
       if (!failedEndpoint || !isRetryableReadError(error)) throw error;
       excluded.add(failedEndpoint);
-      markTestnetRpcFailure(failedEndpoint);
+      markTestnetRpcFailure(failedEndpoint, error);
       failures.push(`${failedEndpoint}: ${errorMessage(error)}`);
       if (attempt < 4) {
         console.warn(`Read failed on ${failedEndpoint}; removing it from this run and selecting another healthy Testnet RPC.`);
@@ -132,7 +132,7 @@ async function execute(
     } catch (error) {
       if (!allowRpcFallback || !isRpcConnectionError(error) || !rpc) throw error;
       excluded.add(rpc);
-      markTestnetRpcFailure(rpc);
+      markTestnetRpcFailure(rpc, error);
       failures.push(`${rpc}: ${cliErrorDetails(error)}`);
       if (attempt < attempts) {
         console.warn(`Read failed on ${rpc}; removing it from this run and selecting another healthy Testnet RPC.`);
@@ -461,7 +461,7 @@ async function assertMinerHasAvailableCapacity(miner: string, rpcEndpoint?: stri
   await withTestnetApi(profile.expectedGenesisHash, async (api) => assertMinerCapacityAtApi(api, miner), rpcEndpoint);
 }
 
-async function assertMinerCapacityAtApi(api: Awaited<ReturnType<typeof connectFlopApi>>, miner: string): Promise<void> {
+async function assertMinerCapacityAtApi(api: FlopApi, miner: string): Promise<void> {
     const capacity = await computeChannel.readMinerCapacity(api, miner);
     if (capacity && !capacity.fits) {
       throw new Error(
@@ -710,7 +710,7 @@ export async function requestFaucet(address: string, network: GatewayNetwork, no
       ...(nonce ? ['--nonce', nonce] : []),
     ], 180_000, false, selection.endpoint);
   } catch (error) {
-    if (isRpcConnectionError(error)) markTestnetRpcFailure(selection.endpoint);
+    if (isRpcConnectionError(error)) markTestnetRpcFailure(selection.endpoint, error);
     throw error;
   } finally {
     await selection.disconnect();
@@ -758,7 +758,7 @@ export async function runDirectMinerInference(
       selection = await probeTestnetRpcEndpoint(rpcEndpoint);
     } catch (error) {
       if (!isRpcConnectionError(error)) throw error;
-      markTestnetRpcFailure(rpcEndpoint);
+      markTestnetRpcFailure(rpcEndpoint, error);
       selection = await selectHealthyTestnetRpc(new Set([rpcEndpoint]));
     }
   } else {
@@ -861,7 +861,7 @@ export async function runDirectMinerInference(
         maxFeeMultiplierRaw: feeOverrideMultiplierRaw ?? MAX_FEE_MULTIPLIER_RAW,
       });
     } catch (error) {
-      if (isRetryableRpcReadFailure(error)) markTestnetRpcFailure(selection.endpoint);
+      if (isRetryableRpcReadFailure(error)) markTestnetRpcFailure(selection.endpoint, error);
       if (error && typeof error === 'object' && Reflect.get(error, 'name') === 'FeeMultiplierExceededError') {
         const multiplierRaw = BigInt(String(Reflect.get(error, 'multiplierRaw')));
         throw new FeeMultiplierSpikeError({ ...selection, feeMultiplierRaw: multiplierRaw });
