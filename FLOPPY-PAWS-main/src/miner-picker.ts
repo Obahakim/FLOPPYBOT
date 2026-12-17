@@ -1,6 +1,7 @@
 const pickerUrl = 'https://live.138-201-203-184.sslip.io/pick';
 const flopMeshLiveUrl = 'https://flopmesh.com/live';
 const flopMeshIndexerUrl = 'https://flopmesh.com';
+const minerSessionHistoryUrl = 'https://19de86g6ehfgldkkda4064igi4.ingress.cpu.dal.aes.akash.pub/v1/sessions/miners';
 export const directOfferEscrowBufferRaw = 50_000_000_000_000_000n;
 export const TESTNET_DIRECT_MODEL = 'qwen/qwen3-8b';
 export const TESTNET_DIRECT_MODELS = [TESTNET_DIRECT_MODEL, 'qwen/qwen3-14b'] as const;
@@ -13,8 +14,55 @@ export type PickedTestnetMiner = {
   indexerUrl: string;
   source: string;
   modelHash?: string;
-  settlementCompletionRate?: number;
+  recentTransactions?: Array<{ openedAt: string; outcome: string }>;
+  recentActivityAt?: string;
 };
+
+export const AUTO_MINER_RECENT_TRANSACTION_COUNT = 5;
+export const AUTO_MINER_MIN_RECENT_SETTLEMENTS = 3;
+export const AUTO_MINER_MAX_ACTIVITY_AGE_MS = 24 * 60 * 60 * 1000;
+
+export function qualifiesForAutoInference(miner: PickedTestnetMiner, now = Date.now()): boolean {
+  const recent = miner.recentTransactions;
+  if (!recent || recent.length < AUTO_MINER_RECENT_TRANSACTION_COUNT) return false;
+  const latestFive = [...recent]
+    .map((transaction) => ({ ...transaction, timestamp: Date.parse(transaction.openedAt) }))
+    .filter((transaction) => Number.isFinite(transaction.timestamp))
+    .sort((a, b) => b.timestamp - a.timestamp)
+    .slice(0, AUTO_MINER_RECENT_TRANSACTION_COUNT);
+  if (latestFive.length !== AUTO_MINER_RECENT_TRANSACTION_COUNT) return false;
+  const latestAt = latestFive[0]!.timestamp;
+  if (latestAt > now + 5 * 60_000 || now - latestAt > AUTO_MINER_MAX_ACTIVITY_AGE_MS) return false;
+  return latestFive.filter((transaction) => transaction.outcome.toLowerCase() === 'settled').length
+    >= AUTO_MINER_MIN_RECENT_SETTLEMENTS;
+}
+
+export async function fetchRecentMinerHistory(miner: PickedTestnetMiner): Promise<PickedTestnetMiner | undefined> {
+  const url = `${minerSessionHistoryUrl}/${encodeURIComponent(miner.miner)}?hours=48`;
+  try {
+    const response = await fetch(url, {
+      headers: { accept: 'application/json' },
+      redirect: 'error',
+      signal: AbortSignal.timeout(12_000),
+    });
+    if (!response.ok) return undefined;
+    const result = await response.json() as { miner?: unknown; recent?: unknown };
+    if (result.miner !== miner.miner || !Array.isArray(result.recent)) return undefined;
+    const recentTransactions = result.recent.flatMap((item): Array<{ openedAt: string; outcome: string }> => {
+      if (!item || typeof item !== 'object') return [];
+      const row = item as Record<string, unknown>;
+      const openedAt = typeof row.opened_at === 'string' ? normalizeActivityTimestamp(row.opened_at) : undefined;
+      if (!openedAt || typeof row.outcome !== 'string') return [];
+      return [{ openedAt, outcome: row.outcome }];
+    });
+    const enriched = { ...miner, recentTransactions };
+    const newest = [...recentTransactions].sort((a, b) => Date.parse(b.openedAt) - Date.parse(a.openedAt))[0];
+    if (newest) enriched.recentActivityAt = newest.openedAt;
+    return enriched;
+  } catch {
+    return undefined;
+  }
+}
 
 export async function pickTestnetMiner(targetFlop = '100'): Promise<PickedTestnetMiner> {
   const targetRaw = parseFlopAmountRaw(targetFlop);
@@ -117,14 +165,6 @@ export async function getFlopMeshTestnetMiners(targetFlop = '100'): Promise<Pick
     const miner = typeof minerInfo.miner === 'string' ? minerInfo.miner : '';
     const endpoint = typeof minerInfo.endpoint === 'string' ? minerInfo.endpoint : '';
     const modelHash = typeof minerInfo.modelHash === 'string' ? minerInfo.modelHash : '';
-    const completionRateRaw = minerInfo.settlementCompletionRate ?? minerInfo.settlement_completion_rate
-      ?? minerInfo.settlementRate ?? minerInfo.settlement_rate;
-    const parsedCompletionRate = typeof completionRateRaw === 'number' || typeof completionRateRaw === 'string'
-      ? Number(completionRateRaw)
-      : Number.NaN;
-    const settlementCompletionRate = Number.isFinite(parsedCompletionRate) && parsedCompletionRate >= 0 && parsedCompletionRate <= 100
-      ? (parsedCompletionRate > 1 ? parsedCompletionRate / 100 : parsedCompletionRate)
-      : undefined;
     const minEscrowFlop = typeof minerInfo.minEscrowFlop === 'string' || typeof minerInfo.minEscrowFlop === 'number'
       ? String(minerInfo.minEscrowFlop)
       : '';
@@ -137,7 +177,6 @@ export async function getFlopMeshTestnetMiners(targetFlop = '100'): Promise<Pick
       || minEscrowRaw === undefined
       || minEscrowRaw <= 0n
       || minEscrowRaw + directOfferEscrowBufferRaw > targetRaw
-      || (settlementCompletionRate !== undefined && settlementCompletionRate < 0.8)
     ) {
       continue;
     }
@@ -153,7 +192,6 @@ export async function getFlopMeshTestnetMiners(targetFlop = '100'): Promise<Pick
       indexerUrl: flopMeshIndexerUrl,
       source: 'FLOPMesh community feed',
       modelHash,
-      ...(settlementCompletionRate === undefined ? {} : { settlementCompletionRate }),
     });
   }
 
@@ -161,6 +199,15 @@ export async function getFlopMeshTestnetMiners(targetFlop = '100'): Promise<Pick
     throw new Error(`FLOPMesh has no ready, capacity-matched ${TESTNET_DIRECT_MODEL} miners.`);
   }
   return candidates;
+}
+
+function normalizeActivityTimestamp(value: string): string | undefined {
+  const trimmed = value.trim();
+  const numeric = /^\d+(?:\.\d+)?$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+  const timestamp = Number.isFinite(numeric)
+    ? (numeric < 10_000_000_000 ? numeric * 1000 : numeric)
+    : Date.parse(trimmed);
+  return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : undefined;
 }
 
 function validateEndpoint(value: string): string | undefined {

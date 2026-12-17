@@ -8,11 +8,12 @@ import { Keyring } from '@polkadot/keyring';
 import { u8aToHex } from '@polkadot/util';
 import { cryptoWaitReady, decodeAddress } from '@polkadot/util-crypto';
 import { config } from './config.js';
-import { directOfferEscrowBufferRaw, getFlopMeshTestnetMiners, pickTestnetMiner, TESTNET_DIRECT_MODEL, TESTNET_DIRECT_MODELS, type PickedTestnetMiner } from './miner-picker.js';
+import { fetchRecentMinerHistory, getFlopMeshTestnetMiners, pickTestnetMiner, qualifiesForAutoInference, TESTNET_DIRECT_MODEL, TESTNET_DIRECT_MODELS, type PickedTestnetMiner } from './miner-picker.js';
 import { assertFeeMultiplierWithinLimit, FeeMultiplierSpikeError, markTestnetRpcFailure, MAX_FEE_MULTIPLIER_RAW, probeTestnetRpcEndpoint, selectHealthyTestnetRpc, type HealthyTestnetRpc } from './rpc-pool.js';
 
 const execFileAsync = promisify(execFile);
 const flopScale = 10n ** 18n;
+const offerEscrowFlexibilityRaw = 1n * flopScale;
 const spikeEscrowMinimumRaw = 25n * flopScale / 10n;
 const spikeFeeMultiplierRaw = 50n * 10n ** 18n;
 const spikeSessionDurationSeconds = 8_000;
@@ -91,6 +92,32 @@ async function withTestnetApi<T>(
     }
   }
   throw new Error(`All healthy FLOP Testnet RPC endpoints failed during this read. ${failures.join(' | ')}`);
+}
+
+type SharedTestnetRpc = {
+  rpc: HealthyTestnetRpc;
+  excluded: Set<string>;
+  reconnects: number;
+};
+
+async function withSharedTestnetRpc<T>(shared: SharedTestnetRpc, operation: (api: FlopApi) => Promise<T>): Promise<T> {
+  try {
+    return await operation(shared.rpc.api);
+  } catch (error) {
+    if (!isRetryableRpcReadFailure(error) || shared.reconnects >= 1) throw error;
+    const failedRpc = shared.rpc;
+    shared.excluded.add(failedRpc.endpoint);
+    shared.reconnects += 1;
+    markTestnetRpcFailure(failedRpc.endpoint, error);
+    await failedRpc.disconnect().catch(() => undefined);
+    shared.rpc = await selectHealthyTestnetRpc(shared.excluded);
+    try {
+      return await operation(shared.rpc.api);
+    } catch (retryError) {
+      if (isRetryableRpcReadFailure(retryError)) markTestnetRpcFailure(shared.rpc.endpoint, retryError);
+      throw retryError;
+    }
+  }
 }
 
 async function execute(
@@ -176,12 +203,12 @@ type TestnetModelDetails = {
   modelIdentity: TestnetModelIdentity;
 };
 
-async function getTestnetModelDetails(modelSlug = TESTNET_DIRECT_MODEL): Promise<TestnetModelDetails> {
+async function getTestnetModelDetails(modelSlug = TESTNET_DIRECT_MODEL, sharedRpc?: SharedTestnetRpc): Promise<TestnetModelDetails> {
   const registryName = modelSlug === 'qwen/qwen3-14b' ? 'Qwen/Qwen3-14B' : 'Qwen/Qwen3-8B';
   const profile = getFlopNetworkProfile('testnet');
   const expectedGenesisHash = profile.expectedGenesisHash;
   if (!expectedGenesisHash) throw new Error('The Testnet profile has no pinned genesis hash.');
-  return withTestnetApi(expectedGenesisHash, async (api) => {
+  const readDetails = async (api: FlopApi): Promise<TestnetModelDetails> => {
     const model = await new OnChainModelRegistry(api).getModelByName(registryName);
     if (!model) throw new Error(`The registered Testnet model ${modelSlug} was not found.`);
     const modelHash = hexToBytes(model.hash);
@@ -218,7 +245,10 @@ async function getTestnetModelDetails(modelSlug = TESTNET_DIRECT_MODEL): Promise
         backendModelName: model.name,
       },
     };
-  });
+  };
+  return sharedRpc
+    ? withSharedTestnetRpc(sharedRpc, readDetails)
+    : withTestnetApi(expectedGenesisHash, readDetails);
 }
 
 type TestnetOfferTerms = {
@@ -250,6 +280,8 @@ type EscrowSelectedTestnetMiner = PickedTestnetMiner & {
 };
 
 export type FeeQuotedTestnetMiner = EscrowSelectedTestnetMiner & {
+  escrowCapFlop: string;
+  explicitEscrowCap: boolean;
   estimatedOpenFeeRaw: string;
   feeMultiplierRaw?: string;
   offerMaxDurationBlocks?: string;
@@ -271,27 +303,30 @@ async function validateTestnetMiner(
   modelDetails: TestnetModelDetails,
   maximumTotalSpendRaw?: bigint,
   prompt = 'Provide a complete and useful response to the request.',
+  sharedRpc?: SharedTestnetRpc,
+  escrowCapFlop = miner.maxFlop,
+  explicitEscrowCap = false,
 ): Promise<FeeQuotedTestnetMiner> {
   if (!TESTNET_DIRECT_MODELS.includes(miner.model as typeof TESTNET_DIRECT_MODELS[number])) throw new Error(`Unexpected model ${miner.model}.`);
   if (miner.modelHash && miner.modelHash.toLowerCase() !== modelDetails.hash.toLowerCase()) {
     throw new Error('The discovery feed model hash does not match the registered Testnet model.');
   }
 
-  const signedOffer = await getCurrentSignedTestnetOffer(miner, modelDetails);
+  const signedOffer = sharedRpc
+    ? await withSharedTestnetRpc(sharedRpc, () => getCurrentSignedTestnetOffer(miner, modelDetails, sharedRpc.rpc.endpoint, escrowCapFlop))
+    : await getCurrentSignedTestnetOffer(miner, modelDetails, undefined, escrowCapFlop);
   const offer = signedOffer.offer;
   if (typeof offer.enclaveKey !== 'string' || !/^0x[0-9a-f]{64}$/i.test(offer.enclaveKey)) {
     throw new Error('The verified offer did not include a valid miner session key.');
   }
   const offerMinimumRaw = parseOfferBigInt(offer.minEscrow, 'minimum escrow');
-  const targetEscrowRaw = flopAmountToRaw(miner.maxFlop);
-  let escrowRaw = offerMinimumRaw + directOfferEscrowBufferRaw;
-  if (offerMinimumRaw > targetEscrowRaw) {
-    throw new Error(`The signed offer minimum ${rawToFlopAmount(offerMinimumRaw)} FLOP exceeds the ${miner.maxFlop} FLOP escrow target.`);
-  }
+  const targetEscrowRaw = flopAmountToRaw(escrowCapFlop);
+  let escrowRaw = offerMinimumRaw + offerEscrowFlexibilityRaw;
   if (escrowRaw > targetEscrowRaw) {
-    throw new Error(`The offer minimum plus the 0.05 FLOP buffer exceeds the ${miner.maxFlop} FLOP escrow target.`);
+    const capLabel = explicitEscrowCap ? '--max-flop cap' : 'configured maximum escrow cap';
+    throw new Error(`Offer minimum ${rawToFlopAmount(offerMinimumRaw)} FLOP + 1 FLOP flexibility buffer requires ${rawToFlopAmount(escrowRaw)} FLOP, above the ${capLabel} of ${escrowCapFlop} FLOP.`);
   }
-  await assertMinerHasAvailableCapacity(miner.miner);
+  await assertMinerHasAvailableCapacity(miner.miner, undefined, sharedRpc);
 
   await computeChannel.fetchProvenSessionInfo(miner.endpoint, {
     genesisHash: modelDetails.genesisHash,
@@ -305,8 +340,8 @@ async function validateTestnetMiner(
     maxFlop: rawToFlopAmount(escrowRaw),
     offerMinimumFlop: rawToFlopAmount(offerMinimumRaw),
   };
-  let estimatedOpenFeeRaw = await estimateOfferOpenFee(selectedMiner, modelDetails, offer, signedOffer.minerSignature);
-  const liveMultiplierRaw = await readNextFeeMultiplier();
+  let estimatedOpenFeeRaw = await estimateOfferOpenFee(selectedMiner, modelDetails, offer, signedOffer.minerSignature, undefined, sharedRpc);
+  const liveMultiplierRaw = await readNextFeeMultiplier(sharedRpc);
   const spikeWindow = liveMultiplierRaw > spikeFeeMultiplierRaw;
   if (spikeWindow && miner.model !== 'qwen/qwen3-14b') {
     throw new Error(`Fees are above 50x; spike sessions require qwen/qwen3-14b so the token budget can support the larger escrow. ${miner.model} was skipped before opening.`);
@@ -319,14 +354,15 @@ async function validateTestnetMiner(
     const feeBasedFloorRaw = (estimatedOpenFeeRaw * 5n + 1n) / 2n;
     const escrowFloorRaw = feeBasedFloorRaw > spikeEscrowMinimumRaw ? feeBasedFloorRaw : spikeEscrowMinimumRaw;
     escrowRaw = escrowRaw > escrowFloorRaw ? escrowRaw : escrowFloorRaw;
-    const targetRaw = flopAmountToRaw(miner.maxFlop);
+    const targetRaw = targetEscrowRaw;
     if (escrowRaw > targetRaw) {
-      throw new Error(`Live fees above 50x require at least ${rawToFlopAmount(escrowRaw)} FLOP escrow (2.5x the quoted extrinsic fee), above this request's ${miner.maxFlop} FLOP spend cap. No channel was opened.`);
+      const capLabel = explicitEscrowCap ? '--max-flop cap' : 'configured maximum escrow cap';
+      throw new Error(`Live fees above 50x require at least ${rawToFlopAmount(escrowRaw)} FLOP escrow (2.5x the quoted extrinsic fee), above the ${capLabel} of ${escrowCapFlop} FLOP. No channel was opened.`);
     }
     selectedMiner = { ...selectedMiner, maxFlop: rawToFlopAmount(escrowRaw) };
-    estimatedOpenFeeRaw = await estimateOfferOpenFee(selectedMiner, modelDetails, offer, signedOffer.minerSignature);
+    estimatedOpenFeeRaw = await estimateOfferOpenFee(selectedMiner, modelDetails, offer, signedOffer.minerSignature, undefined, sharedRpc);
   }
-  await assertMinerGasSolvency(miner.miner, estimatedOpenFeeRaw);
+  await assertMinerGasSolvency(miner.miner, estimatedOpenFeeRaw, sharedRpc);
   if (maximumTotalSpendRaw !== undefined && escrowRaw + estimatedOpenFeeRaw > maximumTotalSpendRaw) {
     throw new Error(
       `The selected escrow and estimated opening fee total ${rawToFlopAmount(escrowRaw + estimatedOpenFeeRaw)} FLOP, `
@@ -337,9 +373,11 @@ async function validateTestnetMiner(
     ? (miner.model === 'qwen/qwen3-14b' ? 2048 : 1536)
     : 2500;
   const plannedPrompt = promptForComputeBudget(prompt, spikeWindow, requestedMaxTokens);
-  const computePlan = await assertPlannedComputeCoversEscrow(miner, modelDetails, plannedPrompt, requestedMaxTokens, escrowRaw);
+  const computePlan = await assertPlannedComputeCoversEscrow(miner, modelDetails, plannedPrompt, requestedMaxTokens, escrowRaw, sharedRpc);
   return {
     ...selectedMiner,
+    escrowCapFlop,
+    explicitEscrowCap,
     estimatedOpenFeeRaw: estimatedOpenFeeRaw.toString(),
     feeMultiplierRaw: liveMultiplierRaw.toString(),
     offerMaxDurationBlocks: offerMaxDurationBlocks.toString(),
@@ -357,6 +395,7 @@ async function assertPlannedComputeCoversEscrow(
   prompt: string,
   requestedMaxTokens: number,
   escrowRaw: bigint,
+  sharedRpc?: SharedTestnetRpc,
 ): Promise<{ plannedGn: bigint; maxTokens: number; payableRaw: bigint }> {
   const catalog = await computeChannel.fetchCatalog(miner.endpoint, fetch);
   const entry = catalog.find((item) => item.id === miner.model);
@@ -378,13 +417,16 @@ async function assertPlannedComputeCoversEscrow(
   const plannedGn = computeChannel.worstCaseTurnGn(model.price, model.contextLength, envelope);
   const profile = getFlopNetworkProfile('testnet');
   if (!profile.expectedGenesisHash) throw new Error('The Testnet profile has no pinned genesis hash.');
-  const payableRaw = await withTestnetApi(profile.expectedGenesisHash, async (api) => {
+  const readPayable = async (api: FlopApi): Promise<bigint> => {
     const hash = await api.rpc.chain.getFinalizedHead();
     const at = await api.at(hash);
     const pricePerGn = await computeChannel.readModelPricePerGn(at, modelDetails.hash);
     const basePerTurn = BigInt((at.consts as any).computeChannel.basePerTurn.toString());
     return basePerTurn + pricePerGn * plannedGn;
-  });
+  };
+  const payableRaw = sharedRpc
+    ? await withSharedTestnetRpc(sharedRpc, readPayable)
+    : await withTestnetApi(profile.expectedGenesisHash, readPayable);
   if (payableRaw < escrowRaw) {
     throw new Error(
       `Planned ${miner.model} work for this prompt and ${maxTokens} completion tokens covers only ${rawToFlopAmount(payableRaw)} FLOP `
@@ -395,33 +437,40 @@ async function assertPlannedComputeCoversEscrow(
   return { plannedGn, maxTokens, payableRaw };
 }
 
-async function readNextFeeMultiplier(): Promise<bigint> {
+async function readNextFeeMultiplier(sharedRpc?: SharedTestnetRpc): Promise<bigint> {
   const profile = getFlopNetworkProfile('testnet');
   if (!profile.expectedGenesisHash) throw new Error('The Testnet profile has no pinned genesis hash.');
-  return withTestnetApi(profile.expectedGenesisHash, async (api) => {
+  const readMultiplier = async (api: FlopApi): Promise<bigint> => {
     const query = (api.query as any).transactionPayment?.nextFeeMultiplier;
     if (typeof query !== 'function') throw new Error('Testnet RPC does not expose the live transaction fee multiplier. Paid inference is paused before channel opening.');
     const value = await query();
     return BigInt(value.toString());
-  });
+  };
+  return sharedRpc
+    ? withSharedTestnetRpc(sharedRpc, readMultiplier)
+    : withTestnetApi(profile.expectedGenesisHash, readMultiplier);
 }
 
-async function assertMinerGasSolvency(miner: string, estimatedFeeRaw: bigint): Promise<void> {
+async function assertMinerGasSolvency(miner: string, estimatedFeeRaw: bigint, sharedRpc?: SharedTestnetRpc): Promise<void> {
   const profile = getFlopNetworkProfile('testnet');
   if (!profile.expectedGenesisHash) throw new Error('The Testnet profile has no pinned genesis hash.');
-  await withTestnetApi(profile.expectedGenesisHash, async (api) => {
+  const checkSolvency = async (api: FlopApi): Promise<void> => {
     const account = await (api.query as any).system.account(miner);
     const freeRaw = BigInt(account.data.free.toString());
     const requiredRaw = estimatedFeeRaw * 2n > 5n * 10n ** 17n ? estimatedFeeRaw * 2n : 5n * 10n ** 17n;
     if (freeRaw < requiredRaw) {
       throw new Error(`Miner ${miner} has only ${rawToFlopAmount(freeRaw)} free FLOP for gas; at least ${rawToFlopAmount(requiredRaw)} is required before opening. Choose a more solvent miner.`);
     }
-  });
+  };
+  if (sharedRpc) await withSharedTestnetRpc(sharedRpc, checkSolvency);
+  else await withTestnetApi(profile.expectedGenesisHash, checkSolvency);
 }
 
 async function getCurrentSignedTestnetOffer(
   miner: PickedTestnetMiner,
   modelDetails: TestnetModelDetails,
+  rpcEndpoint?: string,
+  escrowCapFlop = miner.maxFlop,
 ): Promise<{ offer: TestnetOfferTerms; minerSignature: string }> {
   const listing = await runJson<TestnetOfferListing>([
     '--network', 'testnet',
@@ -431,8 +480,8 @@ async function getCurrentSignedTestnetOffer(
     '--miner', miner.miner,
     '--model-hash', modelDetails.hash,
     '--precision', '2',
-    '--max-flop', miner.maxFlop,
-  ], 120_000);
+    '--max-flop', escrowCapFlop,
+  ], 120_000, false, rpcEndpoint);
   const signedOffer = listing.offers?.find(({ offer: terms }) => (
     terms?.miner === miner.miner
     && typeof terms.modelHash === 'string'
@@ -440,25 +489,63 @@ async function getCurrentSignedTestnetOffer(
     && terms.precision === 2
   ));
   if (!listing.ok || !signedOffer?.offer || typeof signedOffer.minerSignature !== 'string') {
-    throw new Error(`No current signed offer from this miner fits the ${miner.maxFlop} FLOP escrow.`);
+    throw new Error(`No current signed offer from this miner fits the ${escrowCapFlop} FLOP escrow cap.`);
   }
   return { offer: signedOffer.offer, minerSignature: signedOffer.minerSignature };
 }
 
 export async function quoteDirectMinerOpenFee(miner: FeeQuotedTestnetMiner, rpcEndpoint?: string): Promise<bigint> {
-  const modelDetails = await getTestnetModelDetails(miner.model);
-  await assertMinerHasAvailableCapacity(miner.miner, rpcEndpoint);
-  const signedOffer = await getCurrentSignedTestnetOffer(miner, modelDetails);
-  if (parseOfferBigInt(signedOffer.offer.minEscrow, 'minimum escrow') !== flopAmountToRaw(miner.offerMinimumFlop)) {
-    throw new Error('The signed offer minimum changed after confirmation. No transaction was submitted; send /infer again to review the current offer.');
+  let rpc: HealthyTestnetRpc;
+  if (rpcEndpoint) {
+    try {
+      rpc = await probeTestnetRpcEndpoint(rpcEndpoint);
+    } catch (error) {
+      markTestnetRpcFailure(rpcEndpoint, error);
+      rpc = await selectHealthyTestnetRpc(new Set([rpcEndpoint]));
+    }
+  } else {
+    rpc = await selectHealthyTestnetRpc();
   }
-  return estimateOfferOpenFee(miner, modelDetails, signedOffer.offer, signedOffer.minerSignature, rpcEndpoint);
+  const sharedRpc: SharedTestnetRpc = { rpc, excluded: new Set(), reconnects: 0 };
+  try {
+    const modelDetails = await getTestnetModelDetails(miner.model, sharedRpc);
+    await assertMinerHasAvailableCapacity(miner.miner, undefined, sharedRpc);
+    const signedOffer = await withSharedTestnetRpc(sharedRpc, () => getCurrentSignedTestnetOffer(
+      miner, modelDetails, sharedRpc.rpc.endpoint, miner.escrowCapFlop,
+    ));
+    const minimumRaw = parseOfferBigInt(signedOffer.offer.minEscrow, 'minimum escrow');
+    const minimumPlusBufferRaw = minimumRaw + offerEscrowFlexibilityRaw;
+    const capRaw = flopAmountToRaw(miner.escrowCapFlop);
+    if (minimumPlusBufferRaw > capRaw) {
+      const capLabel = miner.explicitEscrowCap ? '--max-flop cap' : 'configured maximum escrow cap';
+      throw new Error(`Offer minimum ${rawToFlopAmount(minimumRaw)} FLOP + 1 FLOP flexibility buffer requires ${rawToFlopAmount(minimumPlusBufferRaw)} FLOP, above the ${capLabel} of ${miner.escrowCapFlop} FLOP.`);
+    }
+    if (minimumRaw !== flopAmountToRaw(miner.offerMinimumFlop)) {
+      throw new Error('The signed offer minimum changed after confirmation. No transaction was submitted; send /infer again to review the current offer.');
+    }
+    const quotedEscrowRaw = miner.spikeWindow && flopAmountToRaw(miner.maxFlop) > minimumPlusBufferRaw
+      ? flopAmountToRaw(miner.maxFlop)
+      : minimumPlusBufferRaw;
+    if (quotedEscrowRaw > capRaw) {
+      const capLabel = miner.explicitEscrowCap ? '--max-flop cap' : 'configured maximum escrow cap';
+      throw new Error(`Required escrow ${rawToFlopAmount(quotedEscrowRaw)} FLOP exceeds the ${capLabel} of ${miner.escrowCapFlop} FLOP.`);
+    }
+    if (quotedEscrowRaw !== flopAmountToRaw(miner.maxFlop)) {
+      throw new Error('The selected escrow no longer matches the offer minimum plus its 1 FLOP flexibility buffer. No transaction was submitted; send /infer again to review the spend.');
+    }
+    const quoteMiner = { ...miner, maxFlop: rawToFlopAmount(quotedEscrowRaw) };
+    return estimateOfferOpenFee(quoteMiner, modelDetails, signedOffer.offer, signedOffer.minerSignature, undefined, sharedRpc);
+  } finally {
+    await sharedRpc.rpc.disconnect().catch(() => undefined);
+  }
 }
 
-async function assertMinerHasAvailableCapacity(miner: string, rpcEndpoint?: string): Promise<void> {
+async function assertMinerHasAvailableCapacity(miner: string, rpcEndpoint?: string, sharedRpc?: SharedTestnetRpc): Promise<void> {
   const profile = getFlopNetworkProfile('testnet');
   if (!profile.expectedGenesisHash) throw new Error('The Testnet profile has no pinned genesis hash.');
-  await withTestnetApi(profile.expectedGenesisHash, async (api) => assertMinerCapacityAtApi(api, miner), rpcEndpoint);
+  const checkCapacity = (api: FlopApi) => assertMinerCapacityAtApi(api, miner);
+  if (sharedRpc) await withSharedTestnetRpc(sharedRpc, checkCapacity);
+  else await withTestnetApi(profile.expectedGenesisHash, checkCapacity, rpcEndpoint);
 }
 
 async function assertMinerCapacityAtApi(api: FlopApi, miner: string): Promise<void> {
@@ -479,6 +566,7 @@ async function estimateOfferOpenFee(
   offer: TestnetOfferTerms,
   minerSignature: string,
   rpcEndpoint?: string,
+  sharedRpc?: SharedTestnetRpc,
 ): Promise<bigint> {
   if (typeof offer.miner !== 'string' || offer.miner !== miner.miner
     || typeof offer.modelHash !== 'string' || offer.modelHash.toLowerCase() !== modelDetails.hash.toLowerCase()
@@ -520,7 +608,7 @@ async function estimateOfferOpenFee(
   });
   const profile = getFlopNetworkProfile('testnet');
   if (!profile.expectedGenesisHash) throw new Error('The Testnet profile has no pinned genesis hash.');
-  return withTestnetApi(profile.expectedGenesisHash, async (api) => {
+  const quoteFee = async (api: FlopApi): Promise<bigint> => {
     if (method === 'forceOpen') throw new Error('A force-open fee quote is not valid for this paid route.');
     const pallet = api.tx.computeChannel;
     if (!pallet) throw new Error('Testnet compute-channel calls are unavailable for fee quoting.');
@@ -533,7 +621,10 @@ async function estimateOfferOpenFee(
     const fee = BigInt(quote.partialFee.toString());
     if (fee <= 0n) throw new Error('The Testnet returned an invalid paid-session fee estimate.');
     return fee;
-  }, rpcEndpoint);
+  };
+  return sharedRpc
+    ? withSharedTestnetRpc(sharedRpc, quoteFee)
+    : withTestnetApi(profile.expectedGenesisHash, quoteFee, rpcEndpoint);
 }
 
 function parseOfferBigInt(value: unknown, label: string): bigint {
@@ -577,8 +668,102 @@ export async function selectTestnetMiner(
   maximumTotalSpendFlop?: string,
   prompt = 'Provide a complete and useful response to the request.',
 ): Promise<FeeQuotedTestnetMiner> {
-  const modelDetails = await getTestnetModelDetails();
-  await computeChannel.ready();
+  const sharedRpc: SharedTestnetRpc = {
+    rpc: await selectHealthyTestnetRpc(),
+    excluded: new Set(),
+    reconnects: 0,
+  };
+  try {
+    await computeChannel.ready();
+    return await selectTestnetMinerWithRpc(targetFlop, maximumTotalSpendFlop, prompt, sharedRpc);
+  } finally {
+    await sharedRpc.rpc.disconnect().catch(() => undefined);
+  }
+}
+
+export async function selectReliableTestnetMiner(
+  targetFlop = '4',
+  prompt = 'Provide a complete and useful response to the request.',
+): Promise<FeeQuotedTestnetMiner> {
+  const sharedRpc: SharedTestnetRpc = {
+    rpc: await selectHealthyTestnetRpc(),
+    excluded: new Set(),
+    reconnects: 0,
+  };
+  try {
+    await computeChannel.ready();
+    const candidates = await getFlopMeshTestnetMiners(targetFlop);
+    const maximumSpendRaw = flopAmountToRaw(targetFlop);
+    const failures: string[] = [];
+    let historyQualified = false;
+    for (const candidate of candidates) {
+      const withHistory = await fetchRecentMinerHistory(candidate);
+      if (!withHistory || !qualifiesForAutoInference(withHistory)) continue;
+      historyQualified = true;
+      try {
+        const details = await getTestnetModelDetails(withHistory.model, sharedRpc);
+        return await validateTestnetMiner(withHistory, details, maximumSpendRaw, prompt, sharedRpc, targetFlop, false);
+      } catch (error) {
+        failures.push(`${withHistory.miner}: ${errorMessage(error)}`);
+        if (isRetryableRpcReadFailure(error) && sharedRpc.reconnects >= 1) throw error;
+      }
+    }
+    if (!historyQualified) {
+      throw new Error('No FLOPMesh miner has at least 3 settlements among its 5 most recent transactions, with the newest transaction within the last 24 hours. Automatic inference will retry without opening a channel.');
+    }
+    throw new Error(`No miner meeting the recent 3-of-5 settlement requirement passed live signed-offer and readiness checks. ${failures.join(' | ')}`);
+  } finally {
+    await sharedRpc.rpc.disconnect().catch(() => undefined);
+  }
+}
+
+export async function refreshReliableMinerTerms(miner: FeeQuotedTestnetMiner, prompt = 'Provide a complete and useful response to the request.'): Promise<bigint> {
+  const current = await getFlopMeshTestnetMiners(miner.escrowCapFlop);
+  const candidate = current.find((item) => item.miner === miner.miner
+    && item.model === miner.model
+    && item.endpoint === miner.endpoint
+    && (!miner.modelHash || item.modelHash?.toLowerCase() === miner.modelHash.toLowerCase()));
+  if (!candidate) {
+    throw new Error('The selected miner no longer has verified recent transaction history. No transaction was submitted.');
+  }
+  // Re-run the full signed-offer, capacity, readiness, solvency, and compute
+  // preflight immediately before submission; discovery alone is not enough.
+  const withHistory = await fetchRecentMinerHistory(candidate);
+  if (!withHistory || !qualifiesForAutoInference(withHistory)) {
+    throw new Error('The selected miner no longer meets the 3-of-5 recent settlement requirement or its latest transaction is older than 24 hours. No transaction was submitted.');
+  }
+  const details = await getTestnetModelDetails(withHistory.model);
+  const refreshed = await validateTestnetMiner(withHistory, details, undefined, prompt, undefined, miner.escrowCapFlop, miner.explicitEscrowCap);
+  if (refreshed.maxFlop !== miner.maxFlop || refreshed.offerMinimumFlop !== miner.offerMinimumFlop) {
+    throw new Error('The selected miner offer or escrow terms changed during recheck. No transaction was submitted.');
+  }
+  return BigInt(refreshed.estimatedOpenFeeRaw);
+}
+
+export async function refreshManualMinerTerms(miner: FeeQuotedTestnetMiner, prompt: string): Promise<FeeQuotedTestnetMiner> {
+  const current = await getFlopMeshTestnetMiners(miner.escrowCapFlop);
+  const candidate = current.find((item) => item.miner === miner.miner
+    && item.model === miner.model && item.endpoint === miner.endpoint
+    && item.modelHash?.toLowerCase() === miner.modelHash?.toLowerCase());
+  if (!candidate) {
+    throw new Error('The selected miner no longer meets the 3-of-5 recent settlement requirement or its latest transaction is older than 24 hours. No transaction was submitted.');
+  }
+  const withHistory = await fetchRecentMinerHistory(candidate);
+  if (!withHistory || !qualifiesForAutoInference(withHistory)) {
+    throw new Error('The selected miner no longer meets the 3-of-5 recent settlement requirement or its latest transaction is older than 24 hours. No transaction was submitted.');
+  }
+  const details = await getTestnetModelDetails(withHistory.model);
+  return validateTestnetMiner(withHistory, details, undefined, prompt, undefined, miner.escrowCapFlop, miner.explicitEscrowCap);
+}
+
+async function selectTestnetMinerWithRpc(
+  targetFlop: string,
+  maximumTotalSpendFlop: string | undefined,
+  prompt: string,
+  sharedRpc: SharedTestnetRpc,
+  explicitEscrowCap = false,
+): Promise<FeeQuotedTestnetMiner> {
+  const modelDetails = await getTestnetModelDetails(TESTNET_DIRECT_MODEL, sharedRpc);
   const failures: string[] = [];
   const maximumTotalSpendRaw = maximumTotalSpendFlop === undefined
     ? undefined
@@ -590,65 +775,67 @@ export async function selectTestnetMiner(
   try {
     const candidate = await pickTestnetMiner(targetFlop);
     try {
-      return await validateTestnetMiner(candidate, modelDetails, maximumTotalSpendRaw, prompt);
+      return await validateTestnetMiner(candidate, modelDetails, maximumTotalSpendRaw, prompt, sharedRpc, targetFlop, explicitEscrowCap);
     } catch (error) {
       failures.push(`${candidate.source} candidate ${candidate.miner}: ${errorMessage(error)}`);
+      if (isRetryableRpcReadFailure(error) && sharedRpc.reconnects >= 1) throw error;
     }
   } catch (error) {
     failures.push(`${error instanceof Error && error.message.includes('HTTP') ? 'Testnet picker' : 'Testnet picker discovery'}: ${errorMessage(error)}`);
+    if (isRetryableRpcReadFailure(error) && sharedRpc.reconnects >= 1) throw error;
   }
 
+  let candidates: PickedTestnetMiner[] = [];
   try {
-    const candidates = await getFlopMeshTestnetMiners(targetFlop);
-    for (const candidate of candidates) {
-      try {
-        return await validateTestnetMiner(candidate, modelDetails, maximumTotalSpendRaw, prompt);
-      } catch (error) {
-        failures.push(`${candidate.source} candidate ${candidate.miner}: ${errorMessage(error)}`);
-      }
-    }
+    candidates = await getFlopMeshTestnetMiners(targetFlop);
   } catch (error) {
     failures.push(`FLOPMesh discovery: ${errorMessage(error)}`);
+  }
+  for (const candidate of candidates) {
+    try {
+      return await validateTestnetMiner(candidate, modelDetails, maximumTotalSpendRaw, prompt, sharedRpc, targetFlop, explicitEscrowCap);
+    } catch (error) {
+      failures.push(`${candidate.source} candidate ${candidate.miner}: ${errorMessage(error)}`);
+      if (isRetryableRpcReadFailure(error) && sharedRpc.reconnects >= 1) throw error;
+    }
   }
 
   throw new Error(`No paid Testnet miner passed signed-offer and live-readiness checks. ${failures.join(' | ')}`);
 }
 
-export async function selectFlopMeshTestnetMiner(targetFlop = '100', prompt = 'Provide a complete and useful response to the request.'): Promise<FeeQuotedTestnetMiner> {
-  await computeChannel.ready();
-  let candidates: PickedTestnetMiner[];
+export async function selectFlopMeshTestnetMiner(
+  targetFlop = '100',
+  prompt = 'Provide a complete and useful response to the request.',
+  explicitEscrowCap = false,
+): Promise<FeeQuotedTestnetMiner> {
+  const sharedRpc: SharedTestnetRpc = {
+    rpc: await selectHealthyTestnetRpc(),
+    excluded: new Set(),
+    reconnects: 0,
+  };
   try {
-    candidates = await getFlopMeshTestnetMiners(targetFlop);
-  } catch (error) {
-    const details = errorMessage(error);
-    return selectManualInferenceFallback(targetFlop, prompt, `FLOPMesh discovery failed: ${details}`);
-  }
-  const failures: string[] = [];
-  for (const candidate of candidates) {
+    await computeChannel.ready();
+    let candidates: PickedTestnetMiner[];
     try {
-      const modelDetails = await getTestnetModelDetails(candidate.model);
-      return await validateTestnetMiner(candidate, modelDetails, undefined, prompt);
+      candidates = await getFlopMeshTestnetMiners(targetFlop);
     } catch (error) {
-      failures.push(`${candidate.miner}: ${errorMessage(error)}`);
+      throw new Error(`FLOPMesh success-rate and recent-activity evidence is unavailable (${errorMessage(error)}). Paid inference is paused before any transaction.`);
     }
-  }
-  return selectManualInferenceFallback(
-    targetFlop,
-    prompt,
-    `No FLOPMesh-discovered paid Testnet miner passed signed-offer and live-readiness checks `
-    + `within the ${targetFlop} FLOP escrow limit${failures.length ? ` (${failures.join(' | ')})` : ''}`,
-  );
-}
-
-async function selectManualInferenceFallback(targetFlop: string, prompt: string, reason: string): Promise<FeeQuotedTestnetMiner> {
-  try {
-    // FLOPMesh's feed may be healthy while publishing a different model than
-    // this bot's configured manual route. Try the Testnet picker in that case
-    // too, then apply the same signed-offer, readiness, balance, and fee checks
-    // before showing the spend confirmation.
-    return await selectTestnetMiner(targetFlop, undefined, prompt);
-  } catch (error) {
-    throw new Error(`${reason}; the Testnet picker fallback also failed (${errorMessage(error)}). No channel was opened.`);
+    const failures: string[] = [];
+    for (const candidate of candidates) {
+      try {
+        const withHistory = await fetchRecentMinerHistory(candidate);
+        if (!withHistory || !qualifiesForAutoInference(withHistory)) continue;
+        const modelDetails = await getTestnetModelDetails(withHistory.model, sharedRpc);
+        return await validateTestnetMiner(withHistory, modelDetails, undefined, prompt, sharedRpc, targetFlop, explicitEscrowCap);
+      } catch (error) {
+        failures.push(`${candidate.miner}: ${errorMessage(error)}`);
+        if (isRetryableRpcReadFailure(error) && sharedRpc.reconnects >= 1) throw error;
+      }
+    }
+    throw new Error(`No FLOPMesh miner with at least 3 settlements among its 5 most recent transactions and a transaction within the last 24 hours passed signed-offer and live-readiness checks within the ${targetFlop} FLOP escrow limit${failures.length ? ` (${failures.join(' | ')})` : ''}. No transaction was submitted.`);
+  } finally {
+    await sharedRpc.rpc.disconnect().catch(() => undefined);
   }
 }
 
@@ -666,8 +853,8 @@ function errorMessage(error: unknown): string {
 }
 
 function isRetryableRpcReadFailure(error: unknown): boolean {
-  const text = errorMessage(error);
-  return /fetch failed|failed HTTP request|RPC unreachable|could not connect|timed out|timeout|ECONNRESET|ECONNREFUSED|ETIMEDOUT/i.test(text);
+  const text = cliErrorDetails(error);
+  return /fetch failed|failed HTTP request|RPC unreachable|could not connect|timed out|timeout|ECONNRESET|ECONNREFUSED|ETIMEDOUT|\[(?:403|429|503)\]|\b403\b|forbidden|too many requests|service unavailable/i.test(text);
 }
 
 export async function walletAddress(): Promise<string> {
@@ -754,13 +941,10 @@ export async function runDirectMinerInference(
 ): Promise<DirectMinerResult> {
   let selection: HealthyTestnetRpc;
   if (rpcEndpoint) {
-    try {
-      selection = await probeTestnetRpcEndpoint(rpcEndpoint);
-    } catch (error) {
-      if (!isRpcConnectionError(error)) throw error;
-      markTestnetRpcFailure(rpcEndpoint, error);
-      selection = await selectHealthyTestnetRpc(new Set([rpcEndpoint]));
-    }
+    // A manually confirmed request must use the RPC that was shown during
+    // confirmation. Silently switching endpoints here makes the transaction
+    // run against a different node than the one the user reviewed.
+    selection = await probeTestnetRpcEndpoint(rpcEndpoint);
   } else {
     selection = await selectHealthyTestnetRpc();
   }
@@ -776,7 +960,7 @@ export async function runDirectMinerInference(
         await assertMinerCapacityAtApi(selection.api, miner.miner);
         break;
       } catch (error) {
-        if (!isRetryableRpcReadFailure(error) || attempt >= 3) throw error;
+        if (rpcEndpoint || !isRetryableRpcReadFailure(error) || attempt >= 3) throw error;
         excluded.add(selection.endpoint);
         await selection.disconnect().catch(() => undefined);
         selection = await selectHealthyTestnetRpc(excluded);

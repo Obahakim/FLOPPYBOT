@@ -4,7 +4,8 @@ import { getFlopNetworkProfile } from '@flop-labs/sdk';
 import { config } from './config.js';
 
 const feeScale = 10n ** 18n;
-export const MAX_FEE_MULTIPLIER_RAW = 50n * feeScale;
+export const MAX_FEE_MULTIPLIER_RAW = 101n * feeScale;
+export const FEE_SPIKE_APPROVAL_RAW = 50n * feeScale;
 const fixedRpcCandidates = [
   // Prefer the canonical WebSocket endpoint before its HTTP alias.
   'wss://testnet.flop.network/',
@@ -12,22 +13,24 @@ const fixedRpcCandidates = [
   'https://flop-testnet-rpc.publicnode.com/',
   'https://api-flop-testnet.n.dwellir.com/',
 ];
+export const OFFICIAL_TESTNET_WSS_RPC = 'wss://testnet.flop.network/';
 const discoveryPages = [
   'https://flopagent.tech/rpc',
   'https://gridnode-ops.net/portal',
 ];
-const endpointProbeTimeoutMs = 8_000;
+const endpointProbeTimeoutMs = 15_000;
 const rpcFailureCooldownMs = 30_000;
 const rpcForbiddenCooldownMs = 15 * 60_000;
 const rpcMaxFailureCooldownMs = 5 * 60_000;
 const rpcFailureUntil = new Map<string, number>();
 const rpcFailureCounts = new Map<string, number>();
+const rpcForbiddenUntil = new Map<string, number>();
 
 function endpointFailureKey(endpoint: string): string | undefined {
   const normalized = normalizeEndpoint(endpoint);
   if (!normalized) return undefined;
   const parsed = new URL(normalized);
-  return `${parsed.host.toLowerCase()}${parsed.pathname}`;
+  return `${parsed.protocol}//${parsed.host.toLowerCase()}${parsed.pathname}`;
 }
 
 function errorText(error: unknown): string {
@@ -57,6 +60,7 @@ export function markTestnetRpcFailure(endpoint: string, errorOrCooldown?: unknow
     cooldownMs = errorOrCooldown;
   } else if (errorOrCooldown !== undefined && /\b403\b|forbidden/i.test(errorText(errorOrCooldown))) {
     cooldownMs = rpcForbiddenCooldownMs;
+    rpcForbiddenUntil.set(key, Date.now() + cooldownMs);
   } else {
     const failures = (rpcFailureCounts.get(key) ?? 0) + 1;
     rpcFailureCounts.set(key, failures);
@@ -80,7 +84,7 @@ export class FeeMultiplierSpikeError extends Error {
   readonly finalizedBlock: bigint;
 
   constructor(selection: Pick<HealthyTestnetRpc, 'endpoint' | 'feeMultiplierRaw' | 'finalizedBlock'>) {
-    super(`Chain fee multiplier ${formatFeeMultiplier(selection.feeMultiplierRaw)} exceeds the 50x ceiling at ${selection.endpoint}; no transaction was submitted.`);
+    super(`Chain fee multiplier ${formatFeeMultiplier(selection.feeMultiplierRaw)} exceeds the 101x ceiling at ${selection.endpoint}; no transaction was submitted.`);
     this.name = 'FeeMultiplierSpikeError';
     this.endpoint = selection.endpoint;
     this.multiplierRaw = selection.feeMultiplierRaw;
@@ -230,14 +234,18 @@ async function probeCandidateList(
   now: number,
   expectedGenesisHash: string,
   failures: string[],
+  ignoreTemporaryCooldowns = false,
 ): Promise<HealthyTestnetRpc | undefined> {
   for (const endpoint of candidates) {
     const key = endpointFailureKey(endpoint);
-    if (excluded.has(endpoint) || !key || (rpcFailureUntil.get(key) ?? 0) > now) continue;
+    const forbiddenUntil = key ? rpcForbiddenUntil.get(key) ?? 0 : 0;
+    if (excluded.has(endpoint) || !key || forbiddenUntil > now
+      || (!ignoreTemporaryCooldowns && (rpcFailureUntil.get(key) ?? 0) > now)) continue;
     try {
       const selected = await probeEndpoint(endpoint, expectedGenesisHash);
       rpcFailureCounts.delete(key);
       rpcFailureUntil.delete(key);
+      rpcForbiddenUntil.delete(key);
       return selected;
     } catch (error) {
       markTestnetRpcFailure(endpoint, error);
@@ -253,7 +261,14 @@ export async function probeTestnetRpcEndpoint(endpoint: string, expectedGenesisH
   if (!expectedHash) throw new Error('The Testnet profile has no pinned genesis hash.');
   const normalized = normalizeEndpoint(endpoint);
   if (!normalized || !isFlopTestnetRpc(normalized)) throw new Error('The selected endpoint is not a recognized FLOP Testnet RPC URL.');
-  return probeEndpoint(normalized, expectedHash);
+  const selected = await probeEndpoint(normalized, expectedHash);
+  const key = endpointFailureKey(normalized);
+  if (key) {
+    rpcFailureCounts.delete(key);
+    rpcFailureUntil.delete(key);
+    rpcForbiddenUntil.delete(key);
+  }
+  return selected;
 }
 
 export async function selectHealthyTestnetRpc(excluded: ReadonlySet<string> = new Set()): Promise<HealthyTestnetRpc> {
@@ -261,6 +276,7 @@ export async function selectHealthyTestnetRpc(excluded: ReadonlySet<string> = ne
   if (!profile.expectedGenesisHash) throw new Error('The Testnet profile has no pinned genesis hash.');
   const now = Date.now();
   for (const [key, until] of rpcFailureUntil) if (until <= now) rpcFailureUntil.delete(key);
+  for (const [key, until] of rpcForbiddenUntil) if (until <= now) rpcForbiddenUntil.delete(key);
   const configured = [config.FLOP_RPC_URL, config.FLOP_RPC_FALLBACK_URL]
     .filter((value): value is string => Boolean(value));
   const baseCandidates = [...new Set([...fixedRpcCandidates, ...configured]
@@ -274,11 +290,29 @@ export async function selectHealthyTestnetRpc(excluded: ReadonlySet<string> = ne
   const discovered = [...new Set((await discoverRpcEndpoints()).filter((endpoint) => !baseSet.has(endpoint)))];
   const fallback = await probeCandidateList(discovered, excluded, now, profile.expectedGenesisHash, failures);
   if (fallback) return fallback;
+  if (failures.length === 0) {
+    const officialRecovery = await probeCandidateList(
+      ['wss://testnet.flop.network/', 'https://testnet.flop.network/'],
+      excluded,
+      now,
+      profile.expectedGenesisHash,
+      failures,
+      true,
+    );
+    if (officialRecovery) return officialRecovery;
+  }
   throw new Error(`No healthy FLOP Testnet RPC endpoint is available. ${failures.join(' | ') || 'All configured endpoints are currently on cooldown.'}`);
 }
 
 export async function selectTestnetRpcEndpoint(excluded: ReadonlySet<string> = new Set()): Promise<Omit<HealthyTestnetRpc, 'api' | 'disconnect'>> {
   const selected = await selectHealthyTestnetRpc(excluded);
+  const { endpoint, latencyMs, finalizedBlock, feeMultiplierRaw } = selected;
+  await selected.disconnect();
+  return { endpoint, latencyMs, finalizedBlock, feeMultiplierRaw };
+}
+
+export async function selectOfficialTestnetWssEndpoint(): Promise<Omit<HealthyTestnetRpc, 'api' | 'disconnect'>> {
+  const selected = await probeTestnetRpcEndpoint(OFFICIAL_TESTNET_WSS_RPC);
   const { endpoint, latencyMs, finalizedBlock, feeMultiplierRaw } = selected;
   await selected.disconnect();
   return { endpoint, latencyMs, finalizedBlock, feeMultiplierRaw };
