@@ -69,6 +69,7 @@ export async function recordInferenceFinished(
   const activities = await readActivities();
   const item = activities.find((activity) => activity.id === id);
   if (!item) throw new Error('Inference activity record was not found.');
+  if (item.status === 'settled' && result.status !== 'settled') return;
   item.finishedAt = new Date().toISOString();
   item.status = result.status;
   const channel = result.channel ?? channelIdFromError(result.error);
@@ -119,7 +120,10 @@ export async function inferenceStats(): Promise<{
     pending: activities.filter(({ status }) => status === 'pending' || status === 'running').length,
     nonqualifying: activities.filter(({ status }) => status === 'nonqualifying').length,
     freeUnscored: activities.filter(({ route }) => route === 'testnet-broker-free').length,
-    lastStartedAt: activities.at(-1)?.startedAt,
+    lastStartedAt: activities
+      .map(({ startedAt }) => startedAt)
+      .filter((startedAt) => Number.isFinite(Date.parse(startedAt)))
+      .sort((a, b) => Date.parse(b) - Date.parse(a))[0],
   };
 }
 

@@ -1,5 +1,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
+import { OwnedTransactionLock } from './transaction-lock.js';
+import { config } from './config.js';
 
 export const INFERENCE_ROLE = 'Inference Worker' as const;
 export const RECOVERY_ROLE = 'Recovery Auditor Worker' as const;
@@ -7,7 +9,8 @@ export const COORDINATOR_ROLE = 'Coordinator & Scorer' as const;
 
 const ledgerPath = resolve('.data/worker-scores.json');
 let ledgerTransaction: Promise<void> | undefined;
-let walletTransaction: Promise<void> | undefined;
+const walletTransactionLock = new OwnedTransactionLock({ ttlMs: config.FLOP_TRANSACTION_LOCK_TTL_MS });
+walletTransactionLock.clearOrphanedOnStartup();
 
 export type WorkerEvent = {
   at: string;
@@ -83,10 +86,99 @@ export async function workerScoreSummary(wallet: string): Promise<string> {
   return [`Wallet: ${wallet}`, ...scores, ...(latest.length ? ['', 'Recent: ', ...latest] : [])].join('\n');
 }
 
-export async function withWalletTransactionLock<T>(work: () => Promise<T>): Promise<T> {
-  const previous = walletTransaction ?? Promise.resolve();
-  let release!: () => void;
-  walletTransaction = new Promise<void>((resolveLock) => { release = resolveLock; });
-  await previous;
-  try { return await work(); } finally { release(); }
+/** Guard only the selected extrinsic's signing, broadcast, and finality window. */
+export function guardWalletSubmissionApi<T extends object>(
+  api: T,
+  signerAddress: string,
+  methods: readonly string[],
+  minimumFreeRaw: bigint,
+  minimumSpendByMethod: Readonly<Record<string, bigint>> = {},
+): T {
+  const wrapExtrinsic = (transaction: any, method: string): any => new Proxy(transaction, {
+    get(target, property) {
+      const original = Reflect.get(target, property, target);
+      if (property !== 'signAndSend' || typeof original !== 'function') {
+        return typeof original === 'function' ? original.bind(target) : original;
+      }
+      return (...initialArgs: any[]) => {
+        const lease = walletTransactionLock.tryAcquire(`computeChannel.${method}`);
+        if (!lease) return Promise.reject(new Error('FLOPPY is handling another paid or recovery transaction. Run /recover again shortly.'));
+        let released = false;
+        let unsubscribe: (() => void) | undefined;
+        const release = () => {
+          if (released) return;
+          released = true;
+          clearTimeout(timeout);
+          unsubscribe?.();
+          walletTransactionLock.release(lease.token);
+        };
+        const timeout = setTimeout(release, 125_000);
+        timeout.unref?.();
+        const callbackIndex = initialArgs.length - 1;
+        const callback = initialArgs[callbackIndex];
+        if (typeof callback !== 'function') {
+          release();
+          return Promise.reject(new Error('Cannot guard wallet submission without an extrinsic status callback.'));
+        }
+        const args = [...initialArgs];
+        args[callbackIndex] = (result: any) => {
+          const status = result?.status;
+          if (status?.isFinalized || ['Invalid', 'Dropped', 'Usurped', 'FinalityTimeout'].some((state) => status?.[`is${state}`])) release();
+          return callback(result);
+        };
+        const send = async () => {
+          const [account, fee, nonce] = await Promise.all([
+            (api as any).query.system.account(signerAddress),
+            target.paymentInfo(signerAddress),
+            (api as any).rpc.system.accountNextIndex(signerAddress),
+          ]);
+          if (released) throw new Error('Wallet submission lock expired before signing; no transaction was submitted.');
+          const freeRaw = BigInt(account.data.free.toString());
+          const feeRaw = BigInt(fee.partialFee.toString());
+          const requiredSpendRaw = minimumSpendByMethod[method] ?? 0n;
+          if (freeRaw < feeRaw + minimumFreeRaw + requiredSpendRaw) {
+            throw new Error(`Latest free balance ${freeRaw} raw FLOP cannot cover estimated fee, ${minimumFreeRaw} raw FLOP reserve, and ${requiredSpendRaw} raw FLOP transaction spend. No transaction was signed.`);
+          }
+          const nonceNumber = Number(nonce.toString());
+          if (!Number.isSafeInteger(nonceNumber) || nonceNumber < 0) throw new Error('RPC returned an invalid latest account nonce; no transaction was signed.');
+          if (typeof args[1] === 'function') args.splice(1, 0, { nonce: nonceNumber });
+          else args[1] = { ...(args[1] ?? {}), nonce: nonceNumber };
+          return await Reflect.apply(original, target, args);
+        };
+        return send().then((unsub) => {
+          if (typeof unsub === 'function') {
+            if (released) (unsub as () => void)();
+            else unsubscribe = unsub as () => void;
+          }
+          return unsub;
+        }).catch((error) => {
+          release();
+          throw error;
+        });
+      };
+    },
+  });
+
+  const originalTx = (api as any).tx;
+  const guardedTx = new Proxy(originalTx, {
+    get(txTarget, pallet) {
+      const palletTx = Reflect.get(txTarget, pallet, txTarget);
+      if (pallet !== 'computeChannel' || !palletTx) return palletTx;
+      return new Proxy(palletTx, {
+        get(palletTarget, method) {
+          const original = Reflect.get(palletTarget, method, palletTarget);
+          if (typeof method !== 'string' || !methods.includes(method) || typeof original !== 'function') return original;
+          return (...args: unknown[]) => wrapExtrinsic(Reflect.apply(original, palletTarget, args), method);
+        },
+      });
+    },
+  });
+
+  return new Proxy(api, {
+    get(target, property) {
+      if (property === 'tx') return guardedTx;
+      const value = Reflect.get(target, property, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
 }

@@ -1,8 +1,8 @@
 const pickerUrl = 'https://live.138-201-203-184.sslip.io/pick';
 const flopMeshLiveUrl = 'https://flopmesh.com/live';
 const flopMeshIndexerUrl = 'https://flopmesh.com';
-const minerSessionHistoryUrl = 'https://19de86g6ehfgldkkda4064igi4.ingress.cpu.dal.aes.akash.pub/v1/sessions/miners';
-export const directOfferEscrowBufferRaw = 50_000_000_000_000_000n;
+const minerChannelHistoryUrl = 'https://testnet.flopscan.io/api/compute-channels';
+export const directOfferEscrowBufferRaw = 1_000_000_000_000_000_000n;
 export const TESTNET_DIRECT_MODEL = 'qwen/qwen3-8b';
 export const TESTNET_DIRECT_MODELS = [TESTNET_DIRECT_MODEL, 'qwen/qwen3-14b'] as const;
 
@@ -33,30 +33,46 @@ export function qualifiesForAutoInference(miner: PickedTestnetMiner, now = Date.
   if (latestFive.length !== AUTO_MINER_RECENT_TRANSACTION_COUNT) return false;
   const latestAt = latestFive[0]!.timestamp;
   if (latestAt > now + 5 * 60_000 || now - latestAt > AUTO_MINER_MAX_ACTIVITY_AGE_MS) return false;
-  return latestFive.filter((transaction) => transaction.outcome.toLowerCase() === 'settled').length
-    >= AUTO_MINER_MIN_RECENT_SETTLEMENTS;
+  const settled = latestFive.filter((transaction) => transaction.outcome.toLowerCase() === 'settled');
+  if (settled.length < AUTO_MINER_MIN_RECENT_SETTLEMENTS) return false;
+  const latestSettlementAt = Math.max(...settled.map((transaction) => transaction.timestamp));
+  return latestSettlementAt <= now + 5 * 60_000
+    && now - latestSettlementAt <= AUTO_MINER_MAX_ACTIVITY_AGE_MS;
 }
 
 export async function fetchRecentMinerHistory(miner: PickedTestnetMiner): Promise<PickedTestnetMiner | undefined> {
-  const url = `${minerSessionHistoryUrl}/${encodeURIComponent(miner.miner)}?hours=48`;
   try {
-    const response = await fetch(url, {
-      headers: { accept: 'application/json' },
-      redirect: 'error',
-      signal: AbortSignal.timeout(12_000),
-    });
-    if (!response.ok) return undefined;
-    const result = await response.json() as { miner?: unknown; recent?: unknown };
-    if (result.miner !== miner.miner || !Array.isArray(result.recent)) return undefined;
-    const recentTransactions = result.recent.flatMap((item): Array<{ openedAt: string; outcome: string }> => {
-      if (!item || typeof item !== 'object') return [];
-      const row = item as Record<string, unknown>;
-      const openedAt = typeof row.opened_at === 'string' ? normalizeActivityTimestamp(row.opened_at) : undefined;
-      if (!openedAt || typeof row.outcome !== 'string') return [];
-      return [{ openedAt, outcome: row.outcome }];
-    });
+    const fetchByStatus = async (status: 'settled' | 'timedout'): Promise<Array<{ openedAt: string; outcome: string }> | undefined> => {
+      const url = new URL(minerChannelHistoryUrl);
+      url.searchParams.set('miner', miner.miner);
+      url.searchParams.set('status', status);
+      url.searchParams.set('limit', '20');
+      const response = await fetch(url, {
+        headers: { accept: 'application/json' },
+        redirect: 'error',
+        signal: AbortSignal.timeout(12_000),
+      });
+      if (!response.ok) return undefined;
+      const result = await response.json() as { data?: unknown; pagination?: unknown };
+      if (!Array.isArray(result.data) || !result.pagination || typeof result.pagination !== 'object') return undefined;
+      const history = result.data.flatMap((item): Array<{ openedAt: string; outcome: string }> => {
+        if (!item || typeof item !== 'object') return [];
+        const row = item as Record<string, unknown>;
+        if (row.miner !== miner.miner || row.status !== status) return [];
+        const openedAt = normalizeActivityTimestamp(row.openedAt);
+        return openedAt ? [{ openedAt, outcome: status }] : [];
+      });
+      return history;
+    };
+    const [settled, timedOut] = await Promise.all([
+      fetchByStatus('settled'),
+      fetchByStatus('timedout'),
+    ]);
+    if (!settled || !timedOut) return undefined;
+    const recentTransactions = [...settled, ...timedOut]
+      .sort((a, b) => Date.parse(b.openedAt) - Date.parse(a.openedAt));
     const enriched = { ...miner, recentTransactions };
-    const newest = [...recentTransactions].sort((a, b) => Date.parse(b.openedAt) - Date.parse(a.openedAt))[0];
+    const newest = recentTransactions[0];
     if (newest) enriched.recentActivityAt = newest.openedAt;
     return enriched;
   } catch {
@@ -118,7 +134,10 @@ export async function pickTestnetMiner(targetFlop = '100'): Promise<PickedTestne
   };
 }
 
-export async function getFlopMeshTestnetMiners(targetFlop = '100'): Promise<PickedTestnetMiner[]> {
+export async function getFlopMeshTestnetMiners(
+  targetFlop = '100',
+  options: { includeNotReady?: boolean } = {},
+): Promise<PickedTestnetMiner[]> {
   const targetRaw = parseFlopAmountRaw(targetFlop);
   if (targetRaw === undefined || targetRaw <= 0n || targetRaw > 100n * 10n ** 18n) {
     throw new Error('Requested miner escrow target must be greater than 0 and no more than 100 FLOP.');
@@ -153,11 +172,13 @@ export async function getFlopMeshTestnetMiners(targetFlop = '100'): Promise<Pick
     if (
       typeof minerInfo.model !== 'string'
       || !TESTNET_DIRECT_MODELS.includes(minerInfo.model as typeof TESTNET_DIRECT_MODELS[number])
-      || minerInfo.ready !== true
-      || minerInfo.gasPaused !== false
-      || minerInfo.capacity_fits !== true
-      || typeof minerInfo.capacity_free_slots !== 'number'
-      || minerInfo.capacity_free_slots < 1
+      || (!options.includeNotReady && (
+        minerInfo.ready !== true
+        || minerInfo.gasPaused !== false
+        || minerInfo.capacity_fits !== true
+        || typeof minerInfo.capacity_free_slots !== 'number'
+        || minerInfo.capacity_free_slots < 1
+      ))
     ) {
       continue;
     }
@@ -196,17 +217,20 @@ export async function getFlopMeshTestnetMiners(targetFlop = '100'): Promise<Pick
   }
 
   if (candidates.length === 0) {
-    throw new Error(`FLOPMesh has no ready, capacity-matched ${TESTNET_DIRECT_MODEL} miners.`);
+    throw new Error(`FLOPMesh has no ${options.includeNotReady ? '' : 'ready, capacity-matched '}${TESTNET_DIRECT_MODELS.join(' / ')} miners.`);
   }
   return candidates;
 }
 
-function normalizeActivityTimestamp(value: string): string | undefined {
-  const trimmed = value.trim();
-  const numeric = /^\d+(?:\.\d+)?$/.test(trimmed) ? Number(trimmed) : Number.NaN;
+function normalizeActivityTimestamp(value: unknown): string | undefined {
+  const numeric = typeof value === 'number'
+    ? value
+    : typeof value === 'string' && /^\d+(?:\.\d+)?$/.test(value.trim())
+      ? Number(value.trim())
+      : Number.NaN;
   const timestamp = Number.isFinite(numeric)
     ? (numeric < 10_000_000_000 ? numeric * 1000 : numeric)
-    : Date.parse(trimmed);
+    : typeof value === 'string' ? Date.parse(value.trim()) : Number.NaN;
   return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : undefined;
 }
 

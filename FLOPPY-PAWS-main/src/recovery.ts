@@ -8,6 +8,7 @@ import { config } from './config.js';
 import { formatFeeMultiplier, selectHealthyTestnetRpc } from './rpc-pool.js';
 import { unsettledInferenceReports } from './usage.js';
 import { inspectAgentIdentity } from './did.js';
+import { guardWalletSubmissionApi } from './roles.js';
 
 const flopScale = 10n ** 18n;
 const explorerPageSize = 100;
@@ -460,7 +461,9 @@ export async function recoverExpiredTestnetChannels(
       }
 
       try {
-        const submitter = new computeChannel.FlopChainSubmitter(rpc.api, pair, true);
+        const submissionReserveRaw = minimumFreeRaw > 3n * flopScale ? minimumFreeRaw : 3n * flopScale;
+        const guardedApi = guardWalletSubmissionApi(rpc.api, pair.address, ['timeout', 'expireForceOpen'], submissionReserveRaw);
+        const submitter = new computeChannel.FlopChainSubmitter(guardedApi as typeof rpc.api, pair, true);
         const chain = new computeChannel.ComputeChannelChainClient(submitter);
         const recovered = method === 'timeout'
           ? await chain.timeout(hexToU8a(current.id))
@@ -476,6 +479,55 @@ export async function recoverExpiredTestnetChannels(
         console.log(`Recovery ${method}: channel=${current.id} expiry=${expiry} current=${block} tx=${recovered.txHash} status=recovered free=${amountText(updatedFree)} FLOP`);
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
+        if (/transaction outcome unconfirmed/i.test(detail)) {
+          const transactionHash = detail.match(/(?:tx(?: hash)?|transaction(?: hash)?)\s*[:= ]\s*(0x[0-9a-f]{64})/i)?.[1]
+            ?? detail.match(/0x[0-9a-f]{64}/i)?.[0];
+          const deadline = Date.now() + 30_000;
+          let reconciledBlock = block;
+          let confirmedRecovered = false;
+          for (let attempt = 0; attempt < 5 && Date.now() < deadline; attempt += 1) {
+            if (attempt > 0) {
+              const delayMs = Math.min(6_000, Math.max(0, deadline - Date.now()));
+              if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+            }
+            if (Date.now() >= deadline) break;
+            try {
+              const snapshot = await finalizedSnapshot(rpc.api);
+              reconciledBlock = snapshot.block;
+              const [channelOption, accountNow] = await Promise.all([
+                (snapshot.at.query as any).computeChannel.channels(current.id),
+                (snapshot.at.query as any).system.account(pair.address),
+              ]);
+              const updatedFree = BigInt(accountNow.data.free.toString());
+              knownFreeRaw = updatedFree;
+              if (!channelOption.isSome || updatedFree > freeRaw + flopScale / 10n) {
+                const recoveryEvidence = !channelOption.isSome
+                  ? 'because the channel is no longer present'
+                  : `after free balance increased by ${signedAmountText(updatedFree - freeRaw)}`;
+                channels.push({
+                  ...current, state, currentBlock: reconciledBlock.toString(), expiryBlock: expiry.toString(), eligible: true,
+                  eligibility: 'expired at finalized head', status: 'recovered', recoveryMethod: method,
+                  ...(transactionHash ? { transactionHash } : {}), estimatedFee: amountText(estimatedFeeRaw),
+                  updatedFreeFlop: amountText(updatedFree),
+                  detail: `The SDK waiter timed out with an unconfirmed transaction outcome, but finalized chain state confirms recovery ${recoveryEvidence}.`,
+                });
+                console.log(`Recovery ${method} reconciled after an unconfirmed SDK outcome: channel=${current.id} tx=${transactionHash ?? 'unknown'} finalized=${reconciledBlock} free=${amountText(updatedFree)} FLOP`);
+                confirmedRecovered = true;
+                break;
+              }
+            } catch (reconcileError) {
+              const reconcileDetail = reconcileError instanceof Error ? reconcileError.message : String(reconcileError);
+              console.warn(`Recovery reconciliation attempt ${attempt + 1}/5 failed for channel=${current.id}: ${reconcileDetail}`);
+            }
+          }
+          if (confirmedRecovered) continue;
+          channels.push({ ...current, state, currentBlock: reconciledBlock.toString(), expiryBlock: expiry.toString(), eligible: true,
+            eligibility: 'expired at finalized head', status: 'failed', recoveryMethod: method,
+            ...(transactionHash ? { transactionHash } : {}), estimatedFee: amountText(estimatedFeeRaw),
+            updatedFreeFlop: amountText(knownFreeRaw), detail });
+          console.error(`Recovery outcome remains unconfirmed after finalized-state reconciliation: channel=${current.id} tx=${transactionHash ?? 'unknown'} detail=${detail}`);
+          continue;
+        }
         const after = await finalizedSnapshot(rpc.api);
         const accountNow = await (after.at.query as any).system.account(pair.address);
         knownFreeRaw = BigInt(accountNow.data.free.toString());

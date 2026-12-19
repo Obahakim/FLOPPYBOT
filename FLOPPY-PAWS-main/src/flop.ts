@@ -7,7 +7,9 @@ import { computeChannel, FlopClient, getFlopNetworkProfile, OnChainModelRegistry
 import { Keyring } from '@polkadot/keyring';
 import { u8aToHex } from '@polkadot/util';
 import { cryptoWaitReady, decodeAddress } from '@polkadot/util-crypto';
+import { guardWalletSubmissionApi } from './roles.js';
 import { config } from './config.js';
+import { fetchCatalogOrRequireSession } from './session-challenge-catalog.js';
 import { fetchRecentMinerHistory, getFlopMeshTestnetMiners, pickTestnetMiner, qualifiesForAutoInference, TESTNET_DIRECT_MODEL, TESTNET_DIRECT_MODELS, type PickedTestnetMiner } from './miner-picker.js';
 import { assertFeeMultiplierWithinLimit, FeeMultiplierSpikeError, markTestnetRpcFailure, MAX_FEE_MULTIPLIER_RAW, probeTestnetRpcEndpoint, selectHealthyTestnetRpc, type HealthyTestnetRpc } from './rpc-pool.js';
 
@@ -288,6 +290,7 @@ export type FeeQuotedTestnetMiner = EscrowSelectedTestnetMiner & {
   plannedMaxTokens: number;
   plannedGn: string;
   plannedWorkRaw: string;
+  computePlanDeferredForSessionAuth?: boolean;
   plannedPromptCharacters: number;
   spikeWindow: boolean;
 };
@@ -306,6 +309,7 @@ async function validateTestnetMiner(
   sharedRpc?: SharedTestnetRpc,
   escrowCapFlop = miner.maxFlop,
   explicitEscrowCap = false,
+  manualEligibilityBypass = false,
 ): Promise<FeeQuotedTestnetMiner> {
   if (!TESTNET_DIRECT_MODELS.includes(miner.model as typeof TESTNET_DIRECT_MODELS[number])) throw new Error(`Unexpected model ${miner.model}.`);
   if (miner.modelHash && miner.modelHash.toLowerCase() !== modelDetails.hash.toLowerCase()) {
@@ -319,6 +323,8 @@ async function validateTestnetMiner(
   if (typeof offer.enclaveKey !== 'string' || !/^0x[0-9a-f]{64}$/i.test(offer.enclaveKey)) {
     throw new Error('The verified offer did not include a valid miner session key.');
   }
+  const offerMaxDurationBlocks = parseOfferBigInt(offer.maxDuration, 'maximum duration');
+  if (offerMaxDurationBlocks <= 0n) throw new Error('The signed offer has no usable channel duration.');
   const offerMinimumRaw = parseOfferBigInt(offer.minEscrow, 'minimum escrow');
   const targetEscrowRaw = flopAmountToRaw(escrowCapFlop);
   let escrowRaw = offerMinimumRaw + offerEscrowFlexibilityRaw;
@@ -326,15 +332,17 @@ async function validateTestnetMiner(
     const capLabel = explicitEscrowCap ? '--max-flop cap' : 'configured maximum escrow cap';
     throw new Error(`Offer minimum ${rawToFlopAmount(offerMinimumRaw)} FLOP + 1 FLOP flexibility buffer requires ${rawToFlopAmount(escrowRaw)} FLOP, above the ${capLabel} of ${escrowCapFlop} FLOP.`);
   }
-  await assertMinerHasAvailableCapacity(miner.miner, undefined, sharedRpc);
+  if (!manualEligibilityBypass) await assertMinerHasAvailableCapacity(miner.miner, undefined, sharedRpc);
 
-  await computeChannel.fetchProvenSessionInfo(miner.endpoint, {
-    genesisHash: modelDetails.genesisHash,
-    account: decodeAddress(miner.miner),
-    minerAddress: miner.miner,
-    enclaveKey: hexToBytes(offer.enclaveKey),
-    modelIdentity: modelDetails.modelIdentity,
-  }, fetch, AbortSignal.timeout(25_000), 2);
+  if (!manualEligibilityBypass) {
+    await computeChannel.fetchProvenSessionInfo(miner.endpoint, {
+      genesisHash: modelDetails.genesisHash,
+      account: decodeAddress(miner.miner),
+      minerAddress: miner.miner,
+      enclaveKey: hexToBytes(offer.enclaveKey),
+      modelIdentity: modelDetails.modelIdentity,
+    }, fetch, AbortSignal.timeout(25_000), 2);
+  }
   let selectedMiner: EscrowSelectedTestnetMiner = {
     ...miner,
     maxFlop: rawToFlopAmount(escrowRaw),
@@ -346,8 +354,6 @@ async function validateTestnetMiner(
   if (spikeWindow && miner.model !== 'qwen/qwen3-14b') {
     throw new Error(`Fees are above 50x; spike sessions require qwen/qwen3-14b so the token budget can support the larger escrow. ${miner.model} was skipped before opening.`);
   }
-  const offerMaxDurationBlocks = parseOfferBigInt(offer.maxDuration, 'maximum duration');
-  if (offerMaxDurationBlocks <= 0n) throw new Error('The signed offer has no usable channel duration.');
   if (spikeWindow) {
     // The opening fee is the only fee quote available before a session exists;
     // use it as a conservative, live settlement-fee proxy for escrow sizing.
@@ -382,8 +388,9 @@ async function validateTestnetMiner(
     feeMultiplierRaw: liveMultiplierRaw.toString(),
     offerMaxDurationBlocks: offerMaxDurationBlocks.toString(),
     plannedMaxTokens: computePlan.maxTokens,
-    plannedGn: computePlan.plannedGn.toString(),
-    plannedWorkRaw: computePlan.payableRaw.toString(),
+    plannedGn: computePlan.sessionChallengeRequired ? 'unavailable (session challenge)' : computePlan.plannedGn.toString(),
+    plannedWorkRaw: computePlan.sessionChallengeRequired ? 'unavailable' : computePlan.payableRaw.toString(),
+    ...(computePlan.sessionChallengeRequired ? { computePlanDeferredForSessionAuth: true } : {}),
     plannedPromptCharacters: plannedPrompt.length,
     spikeWindow,
   };
@@ -396,8 +403,17 @@ async function assertPlannedComputeCoversEscrow(
   requestedMaxTokens: number,
   escrowRaw: bigint,
   sharedRpc?: SharedTestnetRpc,
-): Promise<{ plannedGn: bigint; maxTokens: number; payableRaw: bigint }> {
-  const catalog = await computeChannel.fetchCatalog(miner.endpoint, fetch);
+): Promise<{ plannedGn: bigint; maxTokens: number; payableRaw: bigint; sessionChallengeRequired?: true }> {
+  const catalogResult = await fetchCatalogOrRequireSession(
+    miner.endpoint,
+    computeChannel.fetchCatalog,
+    fetch,
+  );
+  if ('sessionChallengeRequired' in catalogResult) {
+    console.warn(`Miner ${miner.miner} requires a session challenge for /v1/models; skipping the unauthenticated catalog estimate and continuing to the authenticated session handshake.`);
+    return { plannedGn: 0n, maxTokens: requestedMaxTokens, payableRaw: 0n, sessionChallengeRequired: true };
+  }
+  const catalog = catalogResult.catalog;
   const entry = catalog.find((item) => item.id === miner.model);
   if (!entry) throw new Error(`Miner ${miner.miner} does not publish ${miner.model} in its live model catalog.`);
   const model = computeChannel.directModelFromCatalog(entry, miner.miner, Date.now());
@@ -682,8 +698,9 @@ export async function selectTestnetMiner(
 }
 
 export async function selectReliableTestnetMiner(
-  targetFlop = '4',
+  targetFlop = '100',
   prompt = 'Provide a complete and useful response to the request.',
+  excludedMinerAddresses: ReadonlySet<string> = new Set(),
 ): Promise<FeeQuotedTestnetMiner> {
   const sharedRpc: SharedTestnetRpc = {
     rpc: await selectHealthyTestnetRpc(),
@@ -692,9 +709,14 @@ export async function selectReliableTestnetMiner(
   };
   try {
     await computeChannel.ready();
-    const candidates = await getFlopMeshTestnetMiners(targetFlop);
+    const discoveredCandidates = await getFlopMeshTestnetMiners(targetFlop);
+    const candidates = discoveredCandidates.filter(({ miner }) => !excludedMinerAddresses.has(miner));
+    if (candidates.length === 0 && discoveredCandidates.length > 0) {
+      throw new Error('All currently eligible FLOPMesh miners are in the temporary automatic-inference failure cooldown.');
+    }
     const maximumSpendRaw = flopAmountToRaw(targetFlop);
     const failures: string[] = [];
+    const qualified: FeeQuotedTestnetMiner[] = [];
     let historyQualified = false;
     for (const candidate of candidates) {
       const withHistory = await fetchRecentMinerHistory(candidate);
@@ -702,14 +724,29 @@ export async function selectReliableTestnetMiner(
       historyQualified = true;
       try {
         const details = await getTestnetModelDetails(withHistory.model, sharedRpc);
-        return await validateTestnetMiner(withHistory, details, maximumSpendRaw, prompt, sharedRpc, targetFlop, false);
+        qualified.push(await validateTestnetMiner(withHistory, details, maximumSpendRaw, prompt, sharedRpc, targetFlop, false));
       } catch (error) {
         failures.push(`${withHistory.miner}: ${errorMessage(error)}`);
         if (isRetryableRpcReadFailure(error) && sharedRpc.reconnects >= 1) throw error;
       }
     }
     if (!historyQualified) {
-      throw new Error('No FLOPMesh miner has at least 3 settlements among its 5 most recent transactions, with the newest transaction within the last 24 hours. Automatic inference will retry without opening a channel.');
+      throw new Error('No FLOPMesh miner has at least 3 settlements among its 5 most recent completed sessions and a settlement within the last 24 hours. Automatic inference will retry without opening a channel.');
+    }
+    if (qualified.length > 0) {
+      const workRaw = (miner: FeeQuotedTestnetMiner): bigint => {
+        if (miner.computePlanDeferredForSessionAuth) return flopAmountToRaw(miner.maxFlop);
+        try { return BigInt(miner.plannedWorkRaw); } catch { return flopAmountToRaw(miner.maxFlop); }
+      };
+      qualified.sort((left, right) => {
+        const workDifference = workRaw(right) - workRaw(left);
+        if (workDifference !== 0n) return workDifference > 0n ? 1 : -1;
+        const escrowDifference = flopAmountToRaw(right.maxFlop) - flopAmountToRaw(left.maxFlop);
+        if (escrowDifference !== 0n) return escrowDifference > 0n ? 1 : -1;
+        const feeDifference = BigInt(left.estimatedOpenFeeRaw) - BigInt(right.estimatedOpenFeeRaw);
+        return feeDifference > 0n ? 1 : feeDifference < 0n ? -1 : 0;
+      });
+      return qualified[0]!;
     }
     throw new Error(`No miner meeting the recent 3-of-5 settlement requirement passed live signed-offer and readiness checks. ${failures.join(' | ')}`);
   } finally {
@@ -717,8 +754,12 @@ export async function selectReliableTestnetMiner(
   }
 }
 
-export async function refreshReliableMinerTerms(miner: FeeQuotedTestnetMiner, prompt = 'Provide a complete and useful response to the request.'): Promise<bigint> {
-  const current = await getFlopMeshTestnetMiners(miner.escrowCapFlop);
+export async function refreshReliableMinerTerms(
+  miner: FeeQuotedTestnetMiner,
+  prompt = 'Provide a complete and useful response to the request.',
+  targetFlop = miner.escrowCapFlop,
+): Promise<bigint> {
+  const current = await getFlopMeshTestnetMiners(targetFlop);
   const candidate = current.find((item) => item.miner === miner.miner
     && item.model === miner.model
     && item.endpoint === miner.endpoint
@@ -730,10 +771,18 @@ export async function refreshReliableMinerTerms(miner: FeeQuotedTestnetMiner, pr
   // preflight immediately before submission; discovery alone is not enough.
   const withHistory = await fetchRecentMinerHistory(candidate);
   if (!withHistory || !qualifiesForAutoInference(withHistory)) {
-    throw new Error('The selected miner no longer meets the 3-of-5 recent settlement requirement or its latest transaction is older than 24 hours. No transaction was submitted.');
+    throw new Error('The selected miner no longer meets the 3-of-5 recent settlement requirement or has no settlement in the last 24 hours. No transaction was submitted.');
   }
   const details = await getTestnetModelDetails(withHistory.model);
-  const refreshed = await validateTestnetMiner(withHistory, details, undefined, prompt, undefined, miner.escrowCapFlop, miner.explicitEscrowCap);
+  const refreshed = await validateTestnetMiner(
+    withHistory,
+    details,
+    flopAmountToRaw(targetFlop),
+    prompt,
+    undefined,
+    targetFlop,
+    miner.explicitEscrowCap,
+  );
   if (refreshed.maxFlop !== miner.maxFlop || refreshed.offerMinimumFlop !== miner.offerMinimumFlop) {
     throw new Error('The selected miner offer or escrow terms changed during recheck. No transaction was submitted.');
   }
@@ -741,19 +790,15 @@ export async function refreshReliableMinerTerms(miner: FeeQuotedTestnetMiner, pr
 }
 
 export async function refreshManualMinerTerms(miner: FeeQuotedTestnetMiner, prompt: string): Promise<FeeQuotedTestnetMiner> {
-  const current = await getFlopMeshTestnetMiners(miner.escrowCapFlop);
+  const current = await getFlopMeshTestnetMiners(miner.escrowCapFlop, { includeNotReady: true });
   const candidate = current.find((item) => item.miner === miner.miner
     && item.model === miner.model && item.endpoint === miner.endpoint
     && item.modelHash?.toLowerCase() === miner.modelHash?.toLowerCase());
   if (!candidate) {
-    throw new Error('The selected miner no longer meets the 3-of-5 recent settlement requirement or its latest transaction is older than 24 hours. No transaction was submitted.');
+    throw new Error('The selected miner is no longer published in the FLOPMesh feed. No transaction was submitted.');
   }
-  const withHistory = await fetchRecentMinerHistory(candidate);
-  if (!withHistory || !qualifiesForAutoInference(withHistory)) {
-    throw new Error('The selected miner no longer meets the 3-of-5 recent settlement requirement or its latest transaction is older than 24 hours. No transaction was submitted.');
-  }
-  const details = await getTestnetModelDetails(withHistory.model);
-  return validateTestnetMiner(withHistory, details, undefined, prompt, undefined, miner.escrowCapFlop, miner.explicitEscrowCap);
+  const details = await getTestnetModelDetails(candidate.model);
+  return validateTestnetMiner(candidate, details, undefined, prompt, undefined, miner.escrowCapFlop, miner.explicitEscrowCap, true);
 }
 
 async function selectTestnetMinerWithRpc(
@@ -817,23 +862,21 @@ export async function selectFlopMeshTestnetMiner(
     await computeChannel.ready();
     let candidates: PickedTestnetMiner[];
     try {
-      candidates = await getFlopMeshTestnetMiners(targetFlop);
+      candidates = await getFlopMeshTestnetMiners(targetFlop, { includeNotReady: true });
     } catch (error) {
-      throw new Error(`FLOPMesh success-rate and recent-activity evidence is unavailable (${errorMessage(error)}). Paid inference is paused before any transaction.`);
+      throw new Error(`FLOPMesh miner discovery is unavailable (${errorMessage(error)}). Paid inference is paused before any transaction.`);
     }
     const failures: string[] = [];
     for (const candidate of candidates) {
       try {
-        const withHistory = await fetchRecentMinerHistory(candidate);
-        if (!withHistory || !qualifiesForAutoInference(withHistory)) continue;
-        const modelDetails = await getTestnetModelDetails(withHistory.model, sharedRpc);
-        return await validateTestnetMiner(withHistory, modelDetails, undefined, prompt, sharedRpc, targetFlop, explicitEscrowCap);
+        const modelDetails = await getTestnetModelDetails(candidate.model, sharedRpc);
+        return await validateTestnetMiner(candidate, modelDetails, undefined, prompt, sharedRpc, targetFlop, explicitEscrowCap, true);
       } catch (error) {
         failures.push(`${candidate.miner}: ${errorMessage(error)}`);
         if (isRetryableRpcReadFailure(error) && sharedRpc.reconnects >= 1) throw error;
       }
     }
-    throw new Error(`No FLOPMesh miner with at least 3 settlements among its 5 most recent transactions and a transaction within the last 24 hours passed signed-offer and live-readiness checks within the ${targetFlop} FLOP escrow limit${failures.length ? ` (${failures.join(' | ')})` : ''}. No transaction was submitted.`);
+    throw new Error(`No FLOPMesh miner passed signed-offer and live-readiness checks within the ${targetFlop} FLOP escrow limit${failures.length ? ` (${failures.join(' | ')})` : ''}. No transaction was submitted.`);
   } finally {
     await sharedRpc.rpc.disconnect().catch(() => undefined);
   }
@@ -933,11 +976,44 @@ export type DirectMinerResult = {
   completion_tokens?: string;
 };
 
+export class DirectInferenceTimeoutError extends Error {
+  readonly code = 'DIRECT_INFERENCE_TIMEOUT';
+
+  constructor(timeoutMs: number, miner: string) {
+    super(`Paid inference exceeded its ${Math.round(timeoutMs / 60_000)} minute session deadline for miner ${miner}. The SDK session may still be completing channel cleanup; inspect wallet open channels and recovery state before retrying.`);
+    this.name = 'DirectInferenceTimeoutError';
+  }
+}
+
+function waitForDirectSession<T>(operation: Promise<T>, miner: string, timeoutMs: number, signal?: AbortSignal): Promise<T> {
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) throw new Error('Inference timeout must be a positive number of milliseconds.');
+  if (signal?.aborted) return Promise.reject(signal.reason ?? new Error('Paid inference was aborted before the session started.'));
+  return new Promise<T>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(signal?.reason ?? new DirectInferenceTimeoutError(timeoutMs, miner));
+    };
+    timer = setTimeout(() => {
+      cleanup();
+      reject(new DirectInferenceTimeoutError(timeoutMs, miner));
+    }, timeoutMs);
+    timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    operation.then((value) => { cleanup(); resolve(value); }, (error: unknown) => { cleanup(); reject(error); });
+  });
+}
+
 export async function runDirectMinerInference(
   prompt: string,
   miner: FeeQuotedTestnetMiner,
   rpcEndpoint?: string,
   feeOverrideMultiplierRaw?: bigint,
+  options: { signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<DirectMinerResult> {
   let selection: HealthyTestnetRpc;
   if (rpcEndpoint) {
@@ -949,6 +1025,17 @@ export async function runDirectMinerInference(
     selection = await selectHealthyTestnetRpc();
   }
   let client: FlopClient | undefined;
+  let sessionPromise: ReturnType<typeof runDirectSession> | undefined;
+  let sessionCompleted = true;
+  let cleanupRequested = false;
+  let cleanupPromise: Promise<void> | undefined;
+  const cleanup = (): Promise<void> => {
+    cleanupPromise ??= (async () => {
+      if (client) await client.disconnect().catch(() => undefined);
+      await selection.disconnect().catch(() => undefined);
+    })();
+    return cleanupPromise;
+  };
   try {
     if (feeOverrideMultiplierRaw === undefined) assertFeeMultiplierWithinLimit(selection);
     if (selection.feeMultiplierRaw > spikeFeeMultiplierRaw && !miner.spikeWindow) {
@@ -986,7 +1073,7 @@ export async function runDirectMinerInference(
     const escrowRaw = flopAmountToRaw(miner.maxFlop);
     const sessionPrompt = promptForComputeBudget(prompt, miner.spikeWindow, miner.plannedMaxTokens);
     const computePlan = await assertPlannedComputeCoversEscrow(miner, modelDetails, sessionPrompt, miner.plannedMaxTokens, escrowRaw);
-    if (computePlan.maxTokens !== miner.plannedMaxTokens) {
+    if (!computePlan.sessionChallengeRequired && computePlan.maxTokens !== miner.plannedMaxTokens) {
       throw new Error('The live model catalog changed its output-token cap after confirmation. No channel was opened; send /infer again to review the updated compute plan.');
     }
     const offerMaxDurationBlocks = BigInt(miner.offerMaxDurationBlocks ?? '0');
@@ -1000,8 +1087,19 @@ export async function runDirectMinerInference(
     }
     let result;
     try {
-      result = await runDirectSession({
-        api: client.api,
+      const guardedApi = guardWalletSubmissionApi(client.api, client.signer.address, [
+        'openChannel', 'openChannelWithOffer', 'openChannelWithProfiledOffer', 'forceOpen',
+        'settle', 'forceSettle', 'finalize', 'timeout', 'expireForceOpen', 'topUpEscrow',
+      ], 3n * flopScale, {
+        openChannel: escrowRaw,
+        openChannelWithOffer: escrowRaw,
+        openChannelWithProfiledOffer: escrowRaw,
+        forceOpen: escrowRaw,
+      });
+      console.info(`Direct session starting: miner=${miner.miner}`);
+      const sessionStartedAt = Date.now();
+      sessionPromise = runDirectSession({
+        api: guardedApi,
         signer: client.signer,
         miner: miner.miner,
         model: miner.model,
@@ -1035,7 +1133,7 @@ export async function runDirectMinerInference(
           const at = await client!.api.at(finalizedHash);
           const pricePerGn = await computeChannel.readModelPricePerGn(at, modelDetails.hash);
           const basePerTurn = BigInt((at.consts as any).computeChannel.basePerTurn.toString());
-          if (basePerTurn + pricePerGn * computePlan.plannedGn < escrowRaw) {
+          if (!computePlan.sessionChallengeRequired && basePerTurn + pricePerGn * computePlan.plannedGn < escrowRaw) {
             throw new Error('The finalized model price changed after the compute preflight; planned prompt and token work no longer cover escrow. No channel was opened.');
           }
         },
@@ -1044,6 +1142,25 @@ export async function runDirectMinerInference(
         indexerUrl: miner.indexerUrl,
         maxFeeMultiplierRaw: feeOverrideMultiplierRaw ?? MAX_FEE_MULTIPLIER_RAW,
       });
+      sessionCompleted = false;
+      void sessionPromise.then(
+        () => {
+          sessionCompleted = true;
+          console.info(`Direct session returned: miner=${miner.miner} elapsedMs=${Date.now() - sessionStartedAt}`);
+          if (cleanupRequested) void cleanup();
+        },
+        (sessionError: unknown) => {
+          sessionCompleted = true;
+          console.warn(`Direct session threw: miner=${miner.miner} elapsedMs=${Date.now() - sessionStartedAt}: ${errorMessage(sessionError)}`);
+          if (cleanupRequested) void cleanup();
+        },
+      );
+      result = await waitForDirectSession(
+        sessionPromise,
+        miner.miner,
+        options.timeoutMs ?? config.FLOP_INFERENCE_TIMEOUT_MS,
+        options.signal,
+      );
     } catch (error) {
       if (isRetryableRpcReadFailure(error)) markTestnetRpcFailure(selection.endpoint, error);
       if (error && typeof error === 'object' && Reflect.get(error, 'name') === 'FeeMultiplierExceededError') {
@@ -1062,8 +1179,13 @@ export async function runDirectMinerInference(
       completion_tokens: result.receipts[0]?.completionTokens?.toString(),
     };
   } finally {
-    if (client) await client.disconnect().catch(() => undefined);
-    await selection.disconnect().catch(() => undefined);
+    cleanupRequested = true;
+    if (sessionPromise && !sessionCompleted) {
+      console.warn(`Direct session deadline released caller while SDK cleanup remains in flight: miner=${miner.miner}`);
+      void sessionPromise.then(() => cleanup(), () => cleanup());
+    } else {
+      await cleanup();
+    }
   }
 }
 

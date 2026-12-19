@@ -116,6 +116,22 @@ function normalizeEndpoint(value: string): string | undefined {
   }
 }
 
+function transportPriority(endpoint: string): number {
+  switch (new URL(endpoint).protocol) {
+    case 'wss:': return 0;
+    case 'https:': return 1;
+    case 'ws:': return 2;
+    default: return 3;
+  }
+}
+
+function orderRpcEndpoints(endpoints: string[]): string[] {
+  return [...new Set(endpoints)]
+    .map((endpoint, index) => ({ endpoint, index }))
+    .sort((a, b) => transportPriority(a.endpoint) - transportPriority(b.endpoint) || a.index - b.index)
+    .map(({ endpoint }) => endpoint);
+}
+
 function isFlopTestnetRpc(value: string): boolean {
   const endpoint = normalizeEndpoint(value);
   if (!endpoint) return false;
@@ -159,9 +175,9 @@ export async function getTestnetRpcCandidates(): Promise<string[]> {
   const configured = [config.FLOP_RPC_URL, config.FLOP_RPC_FALLBACK_URL]
     .filter((value): value is string => Boolean(value));
   const found = await discoverRpcEndpoints();
-  return [...new Set([...fixedRpcCandidates, ...configured, ...found]
+  return orderRpcEndpoints([...new Set([...fixedRpcCandidates, ...configured, ...found]
     .filter(isFlopTestnetRpc)
-    .map((value) => normalizeEndpoint(value)!))];
+    .map((value) => normalizeEndpoint(value)!))]);
 }
 
 async function probeEndpoint(endpoint: string, expectedGenesisHash: string): Promise<HealthyTestnetRpc> {
@@ -279,15 +295,15 @@ export async function selectHealthyTestnetRpc(excluded: ReadonlySet<string> = ne
   for (const [key, until] of rpcForbiddenUntil) if (until <= now) rpcForbiddenUntil.delete(key);
   const configured = [config.FLOP_RPC_URL, config.FLOP_RPC_FALLBACK_URL]
     .filter((value): value is string => Boolean(value));
-  const baseCandidates = [...new Set([...fixedRpcCandidates, ...configured]
+  const baseCandidates = orderRpcEndpoints([...new Set([...fixedRpcCandidates, ...configured]
     .filter(isFlopTestnetRpc)
-    .map((value) => normalizeEndpoint(value)!))];
+    .map((value) => normalizeEndpoint(value)!))]);
   const failures: string[] = [];
   const primary = await probeCandidateList(baseCandidates, excluded, now, profile.expectedGenesisHash, failures);
   if (primary) return primary;
 
   const baseSet = new Set(baseCandidates);
-  const discovered = [...new Set((await discoverRpcEndpoints()).filter((endpoint) => !baseSet.has(endpoint)))];
+  const discovered = orderRpcEndpoints([...new Set((await discoverRpcEndpoints()).filter((endpoint) => !baseSet.has(endpoint)))]);
   const fallback = await probeCandidateList(discovered, excluded, now, profile.expectedGenesisHash, failures);
   if (fallback) return fallback;
   if (failures.length === 0) {
@@ -312,7 +328,13 @@ export async function selectTestnetRpcEndpoint(excluded: ReadonlySet<string> = n
 }
 
 export async function selectOfficialTestnetWssEndpoint(): Promise<Omit<HealthyTestnetRpc, 'api' | 'disconnect'>> {
-  const selected = await probeTestnetRpcEndpoint(OFFICIAL_TESTNET_WSS_RPC);
+  let selected: HealthyTestnetRpc;
+  try {
+    selected = await probeTestnetRpcEndpoint(OFFICIAL_TESTNET_WSS_RPC);
+  } catch (error) {
+    console.warn(`Official Testnet WSS RPC ${OFFICIAL_TESTNET_WSS_RPC} failed; falling back to another healthy Testnet RPC: ${errorText(error).split('\n')[0]}`);
+    selected = await selectHealthyTestnetRpc();
+  }
   const { endpoint, latencyMs, finalizedBlock, feeMultiplierRaw } = selected;
   await selected.disconnect();
   return { endpoint, latencyMs, finalizedBlock, feeMultiplierRaw };

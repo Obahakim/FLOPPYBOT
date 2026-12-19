@@ -13,13 +13,12 @@ import { inferenceStats, recordInferenceFinished, recordInferenceSettled, record
 import { getTodaySchedule, localDateKey, randomPrompt, saveTodaySchedule, type AutoInferenceDay } from './auto-infer-scheduler.js';
 import { FeeMultiplierSpikeError, FEE_SPIKE_APPROVAL_RAW, formatFeeMultiplier, MAX_FEE_MULTIPLIER_RAW, selectHealthyTestnetRpc, selectOfficialTestnetWssEndpoint, selectTestnetRpcEndpoint } from './rpc-pool.js';
 import { recoverExpiredTestnetChannels, scanExpiredTestnetChannels, type RecoveryRunResult } from './recovery.js';
-import { awardWorkerPoints, awardWorkerPointsOnce, INFERENCE_ROLE, RECOVERY_ROLE, workerScoreSummary, withWalletTransactionLock } from './roles.js';
+import { awardWorkerPoints, awardWorkerPointsOnce, INFERENCE_ROLE, RECOVERY_ROLE, workerScoreSummary } from './roles.js';
 
 const bot = new Bot(config.TELEGRAM_BOT_TOKEN);
 const execFileAsync = promisify(execFile);
 let paused = false;
 let busy = false;
-let recoveryBusy = false;
 let pendingRecoveryApproval: { id: string; chatId: number; channelIds: string[]; approvedMultiplierRaw?: string } | undefined;
 let dependencyUpdateRunning = false;
 
@@ -124,14 +123,15 @@ let autoInferenceTimer: NodeJS.Timeout | undefined;
 let autoInferenceRunning = false;
 let autoInferenceEnabled = config.FLOP_AUTO_INFER_ENABLED;
 let autoInferenceFeeSpikeApproved = false;
-const perAutoInferenceSpendCapFlop = '4';
-const perAutoInferenceSpendCapRaw = 4_000_000_000_000_000_000n;
 const paidFeeReserveRaw = 3_000_000_000_000_000_000n;
 const autoInferenceFeeReserveRaw = paidFeeReserveRaw;
+const configuredAutoInferenceMaxRaw = flopToRaw(config.FLOP_AUTO_INFER_MAX_FLOP);
+const manualOfferIncreaseTolerancePercent = BigInt(config.FLOP_MANUAL_OFFER_INCREASE_TOLERANCE_PERCENT);
+const autoMinerFailureCooldownMs = 7 * 60_000;
+const autoMinerFailureCooldownUntil = new Map<string, number>();
 const autoInferenceFeeCeilingRaw = flopToRaw(config.FLOP_AUTO_INFER_MAX_FEE_MULTIPLIER.trim().replace(/x$/i, ''));
 const paidFeeSafetyMarginPercent = 25n;
 const paidFeeSafetyMarginDivisor = 100n;
-const paidFeeIncreaseToleranceRaw = 500_000_000_000_000_000n;
 
 bot.use(async (ctx, next) => {
   if (ctx.from?.id !== config.TELEGRAM_OWNER_ID || ctx.chat?.type !== 'private') return;
@@ -459,7 +459,21 @@ async function armAutoInference(announce = false): Promise<void> {
   }
 
   if (announce) {
-    await notifyAutoInference(`Continuous automatic Testnet inference is enabled around the clock with no daily run cap. Each session uses up to ${perAutoInferenceSpendCapFlop} FLOP escrow plus network fees, and keeps at least 3 FLOP free as a fee reserve.`);
+    let effectiveCapFlop = config.FLOP_AUTO_INFER_MAX_FLOP;
+    let capDescription = '';
+    try {
+      const address = await walletAddress();
+      const balance = await accountBalance(address, 'testnet');
+      const freeRaw = BigInt(balance.free);
+      const spendableRaw = freeRaw - autoInferenceFeeReserveRaw;
+      const effectiveCapRaw = spendableRaw < configuredAutoInferenceMaxRaw ? spendableRaw : configuredAutoInferenceMaxRaw;
+      effectiveCapFlop = rawToFlop(effectiveCapRaw > 0n ? effectiveCapRaw : 0n);
+    } catch (error) {
+      effectiveCapFlop = `up to ${config.FLOP_AUTO_INFER_MAX_FLOP}`;
+      capDescription = '; the balance-adjusted cap will be checked when a session starts';
+      console.warn(`Could not calculate the live automatic inference cap for the status message: ${message(error)}`);
+    }
+    await notifyAutoInference(`Continuous automatic Testnet inference is enabled around the clock with no daily run cap. Current per-session cap: ${effectiveCapFlop} FLOP${capDescription}, adjusted to preserve at least 3 FLOP as a fee reserve.`);
   }
 
   const delay = Date.parse(schedule.jobs[nextJobIndex]!.at) - Date.now();
@@ -469,7 +483,7 @@ async function armAutoInference(announce = false): Promise<void> {
 
 async function runScheduledAutoInference(jobIndex: number, promptOverride?: string, feeOverrideRaw?: bigint): Promise<void> {
   autoInferenceTimer = undefined;
-  if (!autoInferenceEligible() || busy || faucetBusy || pendingDirectRequest || pendingFaucetId || pendingFaucetRetry) {
+  if (!autoInferenceEligible() || autoInferenceRunning || busy || faucetBusy || pendingDirectRequest || pendingFaucetId || pendingFaucetRetry) {
     if (autoInferenceEligible()) {
       try {
         const schedule = await getTodaySchedule();
@@ -510,18 +524,21 @@ async function runScheduledAutoInference(jobIndex: number, promptOverride?: stri
   let escrowRaw: bigint;
   let address: string;
   let balance: Awaited<ReturnType<typeof accountBalance>>;
+  let effectiveCapFlop: string;
+  let approvedFeeOverrideRaw: bigint | undefined;
   try {
     const feeSnapshot = await selectTestnetRpcEndpoint();
     if (feeSnapshot.feeMultiplierRaw > MAX_FEE_MULTIPLIER_RAW) {
-      job.at = new Date(Date.now() + 5 * 60_000).toISOString();
-      await saveTodaySchedule(schedule);
+      schedule.stopped = true;
+      schedule.stoppedReason = 'configuration';
+      job.status = 'pending';
       busy = false;
-      await notifyAutoInference(`Automatic inference skipped this fee check: ${formatFeeMultiplier(feeSnapshot.feeMultiplierRaw)} exceeds the 101x safety ceiling. It will retry in 5 minutes.`);
-      await armAutoInference();
+      await saveTodaySchedule(schedule);
+      await notifyAutoInference(`Automatic inference stopped: fees reached ${formatFeeMultiplier(feeSnapshot.feeMultiplierRaw)}, above the 101x safety ceiling. Review the network conditions before resuming.`);
       return;
     }
     if (feeSnapshot.feeMultiplierRaw <= autoInferenceFeeCeilingRaw) autoInferenceFeeSpikeApproved = false;
-    const approvedFeeOverrideRaw = feeOverrideRaw
+    approvedFeeOverrideRaw = feeOverrideRaw
       ?? (autoInferenceFeeSpikeApproved ? MAX_FEE_MULTIPLIER_RAW : undefined);
     if (feeSnapshot.feeMultiplierRaw > autoInferenceFeeCeilingRaw && approvedFeeOverrideRaw === undefined) {
       if (config.TELEGRAM_OWNER_ID) await askFeeMultiplierOverride(config.TELEGRAM_OWNER_ID, {
@@ -541,41 +558,53 @@ async function runScheduledAutoInference(jobIndex: number, promptOverride?: stri
     if (address !== onChain.wallet) throw new Error(`Inference signer ${address} does not match recovery signer ${onChain.wallet}.`);
     balance = await accountBalance(address, 'testnet');
     const currentFreeRaw = BigInt(balance.free);
-    if (currentFreeRaw <= autoInferenceFeeReserveRaw) {
+    const spendableRaw = currentFreeRaw - autoInferenceFeeReserveRaw;
+    if (spendableRaw <= 0n) {
       schedule.stopped = true;
       schedule.stoppedReason = 'low_balance';
       job.status = 'pending';
-      await saveTodaySchedule(schedule);
       busy = false;
+      await saveTodaySchedule(schedule);
       await notifyAutoInference(`Automatic inference paused: wallet free balance is ${rawToFlop(currentFreeRaw)} FLOP, at the 3 FLOP fee reserve. Add funds, then use /resume to continue.`);
       return;
     }
+    const effectiveCapRaw = spendableRaw < configuredAutoInferenceMaxRaw ? spendableRaw : configuredAutoInferenceMaxRaw;
+    effectiveCapFlop = rawToFlop(effectiveCapRaw);
     const openChannels = onChain.channels.filter(({ state }) => state === 'Open' || state === 'PendingAck');
     if (openChannels.length >= config.FLOP_MAX_OPEN_CHANNELS) {
       job.at = new Date(Date.now() + 5 * 60_000).toISOString();
+      busy = false;
       await saveTodaySchedule(schedule);
       await notifyAutoInference(`Automatic inference is waiting at the ${config.FLOP_MAX_OPEN_CHANNELS} open-channel limit (${openChannels.length} currently open). It will check again in 5 minutes.`);
-      busy = false;
       await armAutoInference();
       return;
     }
-    miner = await selectReliableTestnetMiner(perAutoInferenceSpendCapFlop, prompt);
+    miner = await selectReliableTestnetMiner(effectiveCapFlop, prompt, activeAutoMinerFailureCooldowns());
     escrowRaw = flopToRaw(miner.maxFlop);
     const estimatedFeeRaw = BigInt(miner.estimatedOpenFeeRaw);
     const sessionSpendRaw = escrowRaw + estimatedFeeRaw;
-    if (sessionSpendRaw > perAutoInferenceSpendCapRaw) {
+    if (sessionSpendRaw > effectiveCapRaw) {
       job.at = new Date(Date.now() + 5 * 60_000).toISOString();
-      await saveTodaySchedule(schedule);
-      await notifyAutoInference(`Automatic inference is waiting because the selected escrow and estimated network fee exceed the ${perAutoInferenceSpendCapFlop} FLOP per-session limit. It will check again in 5 minutes.`);
       busy = false;
+      await saveTodaySchedule(schedule);
+      await notifyAutoInference(`Automatic inference is waiting because the selected escrow and estimated network fee exceed the current ${effectiveCapFlop} FLOP cap. It will check again in 5 minutes.`);
       await armAutoInference();
       return;
     }
   } catch (error) {
+    if (isGenesisMismatch(error)) {
+      schedule.stopped = true;
+      schedule.stoppedReason = 'configuration';
+      job.status = 'pending';
+      busy = false;
+      await saveTodaySchedule(schedule);
+      await notifyAutoInference(`Automatic inference stopped because the RPC genesis does not match the configured Testnet. No transaction was submitted. ${message(error)}`);
+      return;
+    }
     job.at = new Date(Date.now() + 5 * 60_000).toISOString();
+    busy = false;
     await saveTodaySchedule(schedule);
     console.warn(`Automatic inference preflight failed; retrying in 5 minutes: ${message(error)}`);
-    busy = false;
     await armAutoInference();
     return;
   }
@@ -583,35 +612,70 @@ async function runScheduledAutoInference(jobIndex: number, promptOverride?: stri
   // Reconfirm the miner's recent success evidence and current signed-offer
   // terms immediately before any wallet transaction (including a faucet top-up).
   try {
-    const refreshedFeeRaw = await refreshReliableMinerTerms(miner, prompt);
+    balance = await accountBalance(address, 'testnet');
+    const refreshedFreeRaw = BigInt(balance.free);
+    const refreshedSpendableRaw = refreshedFreeRaw - autoInferenceFeeReserveRaw;
+    if (refreshedSpendableRaw <= 0n) {
+      schedule.stopped = true;
+      schedule.stoppedReason = 'low_balance';
+      job.status = 'pending';
+      busy = false;
+      await saveTodaySchedule(schedule);
+      await notifyAutoInference(`Automatic inference paused: wallet free balance is ${rawToFlop(refreshedFreeRaw)} FLOP, at the 3 FLOP fee reserve. Add funds, then use /resume to continue.`);
+      return;
+    }
+    const refreshedCapRaw = refreshedSpendableRaw < configuredAutoInferenceMaxRaw ? refreshedSpendableRaw : configuredAutoInferenceMaxRaw;
+    effectiveCapFlop = rawToFlop(refreshedCapRaw);
+    const refreshed = await refreshAutoMinerWithFailover(miner, prompt, effectiveCapFlop);
+    miner = refreshed.miner;
+    const refreshedFeeRaw = refreshed.feeRaw;
     miner = { ...miner, estimatedOpenFeeRaw: refreshedFeeRaw.toString() };
     escrowRaw = flopToRaw(miner.maxFlop);
     const refreshedSpendRaw = escrowRaw + refreshedFeeRaw;
-    if (refreshedSpendRaw > perAutoInferenceSpendCapRaw) {
+    if (refreshedSpendRaw > refreshedCapRaw) {
       job.at = new Date(Date.now() + 5 * 60_000).toISOString();
-      await saveTodaySchedule(schedule);
-      await notifyAutoInference(`Automatic inference is waiting because the refreshed offer and fee quote exceed the ${perAutoInferenceSpendCapFlop} FLOP per-session limit. It will check again in five minutes.`);
       busy = false;
+      await saveTodaySchedule(schedule);
+      await notifyAutoInference(`Automatic inference is waiting because the refreshed offer and fee quote exceed the current ${effectiveCapFlop} FLOP cap. It will check again in five minutes.`);
       await armAutoInference();
       return;
     }
     balance = await accountBalance(address, 'testnet');
+    const latestFreeRaw = BigInt(balance.free);
+    if (latestFreeRaw - autoInferenceFeeReserveRaw <= 0n) {
+      schedule.stopped = true;
+      schedule.stoppedReason = 'low_balance';
+      job.status = 'pending';
+      busy = false;
+      await saveTodaySchedule(schedule);
+      await notifyAutoInference(`Automatic inference paused: wallet free balance is ${rawToFlop(latestFreeRaw)} FLOP, at the 3 FLOP fee reserve. Add funds, then use /resume to continue.`);
+      return;
+    }
     const liveChannels = await scanExpiredTestnetChannels();
     if (liveChannels.wallet !== address) throw new Error(`Inference signer ${address} does not match recovery signer ${liveChannels.wallet}.`);
     const activeCount = liveChannels.channels.filter(({ state }) => state === 'Open' || state === 'PendingAck').length;
     if (activeCount >= config.FLOP_MAX_OPEN_CHANNELS) {
       job.at = new Date(Date.now() + 5 * 60_000).toISOString();
+      busy = false;
       await saveTodaySchedule(schedule);
       await notifyAutoInference(`Automatic inference is waiting at the ${config.FLOP_MAX_OPEN_CHANNELS} open-channel limit (${activeCount} currently open). It will check again in five minutes.`);
-      busy = false;
       await armAutoInference();
       return;
     }
   } catch (error) {
+    if (isGenesisMismatch(error)) {
+      schedule.stopped = true;
+      schedule.stoppedReason = 'configuration';
+      job.status = 'pending';
+      busy = false;
+      await saveTodaySchedule(schedule);
+      await notifyAutoInference(`Automatic inference stopped because the RPC genesis does not match the configured Testnet. No transaction was submitted. ${message(error)}`);
+      return;
+    }
     job.at = new Date(Date.now() + 5 * 60_000).toISOString();
+    busy = false;
     await saveTodaySchedule(schedule);
     await notifyAutoInference(`Automatic miner and offer recheck failed before submission; no inference or faucet transaction was sent. Retrying in five minutes: ${message(error)}`);
-    busy = false;
     await armAutoInference();
     return;
   }
@@ -691,7 +755,7 @@ async function runScheduledAutoInference(jobIndex: number, promptOverride?: stri
   try {
     activityId = await recordInferenceStarted('paid-offer-auto', miner.model);
     console.info(`Scheduled paid Testnet inference starting: miner=${miner.miner} model=${miner.model} escrow=${miner.maxFlop} FLOP.`);
-    const result = await withWalletTransactionLock(() => runDirectMinerInference(prompt, miner, undefined, approvedFeeOverrideRaw));
+    const result = await runDirectMinerInference(prompt, miner, undefined, approvedFeeOverrideRaw);
     channel = result.channel;
     settleTx = result.settle_tx;
     outcome = settleTx ? 'settled' : 'pending';
@@ -707,16 +771,29 @@ async function runScheduledAutoInference(jobIndex: number, promptOverride?: stri
     }
   } catch (error) {
     failure = message(error);
+    if (isGenesisMismatch(error) || isAutoFeeReserveViolation(error)) {
+      schedule.stopped = true;
+      schedule.stoppedReason = isAutoFeeReserveViolation(error) ? 'low_balance' : 'configuration';
+      job.status = 'pending';
+      preservePendingJob = true;
+      await saveTodaySchedule(schedule);
+      await notifyAutoInference(isAutoFeeReserveViolation(error)
+        ? `Automatic inference paused because the latest wallet balance would violate the 3 FLOP fee reserve. No channel was opened. ${failure}`
+        : `Automatic inference stopped because the RPC genesis does not match the configured Testnet. No transaction was submitted. ${failure}`);
+      return;
+    }
     await awardWorkerPoints(address, /duplicate|already exists/i.test(failure) ? 'duplicate_channel' : 'failed_error', INFERENCE_ROLE, failure);
     if (error instanceof FeeMultiplierSpikeError) {
       schedule.spentRaw = (BigInt(schedule.spentRaw) - escrowRaw - feeEstimateRaw).toString();
       job.status = 'pending';
       preservePendingJob = true;
       if (error.multiplierRaw > MAX_FEE_MULTIPLIER_RAW) {
-        job.at = new Date(Date.now() + 5 * 60_000).toISOString();
+        schedule.stopped = true;
+        schedule.stoppedReason = 'configuration';
+        job.status = 'pending';
         preservePendingJob = true;
         await saveTodaySchedule(schedule);
-        await notifyAutoInference(`Automatic inference was not submitted: fees reached ${formatFeeMultiplier(error.multiplierRaw)}, above the 101x safety ceiling. It will retry in five minutes.`);
+        await notifyAutoInference(`Automatic inference stopped: fees reached ${formatFeeMultiplier(error.multiplierRaw)}, above the 101x safety ceiling. Review the network conditions before resuming.`);
         return;
       }
       await saveTodaySchedule(schedule);
@@ -728,23 +805,36 @@ async function runScheduledAutoInference(jobIndex: number, promptOverride?: stri
       }
       return;
     }
-    if (/\bchannel\b\s*:?\s*0x[0-9a-f]{16,}/i.test(failure) || /outcome (?:is )?unknown|unconfirmed|inspect finalized channel/i.test(failure)) {
-      outcome = 'pending';
-      preservePendingJob = false;
+    const isSessionTimeout = Boolean(error && typeof error === 'object'
+      && Reflect.get(error, 'code') === 'DIRECT_INFERENCE_TIMEOUT');
+    const channelMatch = failure.match(/\bchannel\b\s*:?\s*(0x[0-9a-f]{64})/i);
+    if (isSessionTimeout) {
+      if (channelMatch) {
+        channel = channelMatch[1];
+        outcome = 'pending';
+      }
       job.status = 'skipped';
-    }
-    const updateRequested = outcome !== 'pending' && await offerCliSdkUpdate(error);
-    if (updateRequested) {
-      schedule.stopped = true;
-      schedule.stoppedReason = 'dependency_update_required';
+      preservePendingJob = false;
+      await notifyAutoInference(`Automatic inference reached its session timeout; this prompt will not be resubmitted. Activity recorded as ${outcome}${channel ? ` for channel ${channel}` : ' because no channel ID was reported'}. The SDK may still be completing channel cleanup. Check open channels and recovery state before retrying. ${failure}`);
     } else {
-      if (outcome === 'pending') {
-        await notifyAutoInference(`Automatic inference may have an unresolved on-chain outcome; this prompt will not be retried to avoid a duplicate. The next prompt will proceed only if the live open-channel limit allows it.\n${failure}`);
+      if (/\bchannel\b\s*:?\s*0x[0-9a-f]{16,}/i.test(failure) || /outcome (?:is )?unknown|unconfirmed|inspect finalized channel/i.test(failure)) {
+        outcome = 'pending';
+        preservePendingJob = false;
+        job.status = 'skipped';
+      }
+      const updateRequested = outcome !== 'pending' && await offerCliSdkUpdate(error);
+      if (updateRequested) {
+        schedule.stopped = true;
+        schedule.stoppedReason = 'dependency_update_required';
       } else {
-        preservePendingJob = true;
-        job.status = 'pending';
-        job.at = new Date(Date.now() + 5 * 60_000).toISOString();
-        console.warn(`Scheduled wallet inference failed; retrying in 5 minutes: ${failure}`);
+        if (outcome === 'pending') {
+          await notifyAutoInference(`Automatic inference may have an unresolved on-chain outcome; this prompt will not be retried to avoid a duplicate. The next prompt will proceed only if the live open-channel limit allows it.\n${failure}`);
+        } else {
+          preservePendingJob = true;
+          job.status = 'pending';
+          job.at = new Date(Date.now() + 5 * 60_000).toISOString();
+          console.warn(`Scheduled wallet inference failed; retrying in 5 minutes: ${failure}`);
+        }
       }
     }
   } finally {
@@ -756,7 +846,7 @@ async function runScheduledAutoInference(jobIndex: number, promptOverride?: stri
         console.error('Could not persist automatic inference stats:', message(error));
       }
     }
-    if (!preservePendingJob) job.status = 'finished';
+    if (!preservePendingJob && job.status !== 'skipped') job.status = 'finished';
     if (!preservePendingJob) {
       const nextPending = schedule.jobs.find((candidate) => candidate.status === 'pending');
       if (nextPending) nextPending.at = new Date(Date.now() + 1000).toISOString();
@@ -770,14 +860,16 @@ async function runScheduledAutoInference(jobIndex: number, promptOverride?: stri
     busy = false;
     autoInferenceRunning = false;
   }
-    await armAutoInference();
+  await armAutoInference();
 }
 
 async function notifyAutoInference(text: string): Promise<void> {
+  const correlationId = randomUUID().slice(0, 8);
+  const messageSnippet = text.replace(/\s+/g, ' ').slice(0, 240);
   try {
     await bot.api.sendMessage(config.TELEGRAM_OWNER_ID, text.slice(0, 3900));
   } catch (error) {
-    console.error(`Could not report automatic inference to Telegram: ${message(error)}`);
+    console.error(`[auto-infer:${correlationId}] Telegram delivery failed; message="${messageSnippet}"`, error);
   }
 }
 
@@ -828,7 +920,78 @@ function paidSpendDescription(miner: FeeQuotedTestnetMiner): string {
   const minimumPlusBufferRaw = flopToRaw(miner.offerMinimumFlop) + 1_000_000_000_000_000_000n;
   const spikeAdjustmentRaw = flopToRaw(miner.maxFlop) - minimumPlusBufferRaw;
   const escrowCapLabel = miner.explicitEscrowCap ? 'explicit --max-flop cap' : 'configured escrow cap';
-  return `Offer minimum: ${miner.offerMinimumFlop} FLOP; minimum + 1 FLOP flexibility buffer: ${rawToFlop(minimumPlusBufferRaw)} FLOP; final escrow: ${miner.maxFlop} FLOP${spikeAdjustmentRaw > 0n ? ` (includes ${rawToFlop(spikeAdjustmentRaw)} FLOP spike-window adjustment)` : ''}, within the ${miner.escrowCapFlop} FLOP ${escrowCapLabel}. Compute plan: ${miner.model}, ${miner.plannedPromptCharacters} prompt characters, at most ${miner.plannedMaxTokens} completion tokens, ${miner.plannedGn} planned G_n, covering ${rawToFlop(BigInt(miner.plannedWorkRaw))} FLOP at the finalized model price. Live network-fee estimate: ${rawToFlop(feeEstimateRaw)} FLOP; required balance includes a 25% fee margin and a separate 3 FLOP reserve (${rawToFlop(requiredRaw)} FLOP free total).`;
+  const computePlan = miner.computePlanDeferredForSessionAuth
+    ? `Compute plan: ${miner.model}, up to ${miner.plannedMaxTokens} completion tokens; the miner requires a session challenge for /v1/models, so catalog pricing could not be checked before approval.`
+    : `Compute plan: ${miner.model}, ${miner.plannedPromptCharacters} prompt characters, at most ${miner.plannedMaxTokens} completion tokens, ${miner.plannedGn} planned G_n, covering ${rawToFlop(BigInt(miner.plannedWorkRaw))} FLOP at the finalized model price.`;
+  return `Offer minimum: ${miner.offerMinimumFlop} FLOP; minimum + 1 FLOP flexibility buffer: ${rawToFlop(minimumPlusBufferRaw)} FLOP; final escrow: ${miner.maxFlop} FLOP${spikeAdjustmentRaw > 0n ? ` (includes ${rawToFlop(spikeAdjustmentRaw)} FLOP spike-window adjustment)` : ''}, within the ${miner.escrowCapFlop} FLOP ${escrowCapLabel}. ${computePlan} Live network-fee estimate: ${rawToFlop(feeEstimateRaw)} FLOP; required balance includes a 25% fee margin and a separate 3 FLOP reserve (${rawToFlop(requiredRaw)} FLOP free total).`;
+}
+
+function activeAutoMinerFailureCooldowns(): Set<string> {
+  const now = Date.now();
+  for (const [miner, until] of autoMinerFailureCooldownUntil) {
+    if (until <= now) autoMinerFailureCooldownUntil.delete(miner);
+  }
+  return new Set(autoMinerFailureCooldownUntil.keys());
+}
+
+function coolDownAutoMiner(miner: string): void {
+  autoMinerFailureCooldownUntil.set(miner, Date.now() + autoMinerFailureCooldownMs);
+}
+
+function isAutoMinerEligibilityDrift(error: unknown): boolean {
+  return /3-of-5|recent settlement|last 24 hours|verified recent transaction history|capacity check rejected|capacity.{0,30}(?:rejected|no longer|unavailable)|capacity-matched|readiness|overdue|open session.{0,80}(?:beyond|expired)|no longer published|no FLOPMesh miner/i.test(message(error));
+}
+
+function isGenesisMismatch(error: unknown): boolean {
+  return /genesis mismatch|GENESIS_MISMATCH|does not match.*genesis/i.test(message(error));
+}
+
+function isAutoFeeReserveViolation(error: unknown): boolean {
+  return /Latest free balance .*cannot cover estimated fee, .*3000000000000000000 raw FLOP reserve/i.test(message(error));
+}
+
+async function refreshAutoMinerWithFailover(
+  miner: FeeQuotedTestnetMiner,
+  prompt: string,
+  effectiveCapFlop: string,
+): Promise<{ miner: FeeQuotedTestnetMiner; feeRaw: bigint }> {
+  try {
+    return { miner, feeRaw: await refreshReliableMinerTerms(miner, prompt, effectiveCapFlop) };
+  } catch (error) {
+    if (!isAutoMinerEligibilityDrift(error)) throw error;
+    coolDownAutoMiner(miner.miner);
+    const replacement = await selectReliableTestnetMiner(effectiveCapFlop, prompt, activeAutoMinerFailureCooldowns());
+    try {
+      const feeRaw = await refreshReliableMinerTerms(replacement, prompt, effectiveCapFlop);
+      return { miner: replacement, feeRaw };
+    } catch (replacementError) {
+      if (isAutoMinerEligibilityDrift(replacementError)) coolDownAutoMiner(replacement.miner);
+      throw replacementError;
+    }
+  }
+}
+
+function isManualOfferDrift(error: unknown): boolean {
+  return /no current signed offer|signed offer minimum changed|offer.{0,40}(?:changed|expired|no longer valid|does not fit)|escrow terms changed|selected escrow no longer matches|no longer published in the FLOPMesh feed/i.test(message(error));
+}
+
+async function askManualSpendReconfirmation(
+  ctx: Context,
+  prompt: string,
+  miner: FeeQuotedTestnetMiner,
+  reason: string,
+): Promise<void> {
+  const id = randomUUID();
+  pendingDirectRequest = { id, prompt, miner };
+  busy = false;
+  try {
+    await ctx.reply(`${reason}\nUpdated quote for ${miner.miner} (${miner.model}) at ${miner.endpoint}. ${paidSpendDescription(miner)} Confirm updated spend?`, {
+      reply_markup: new InlineKeyboard().text('Confirm updated spend', `direct:confirm:${id}`).text('Cancel', `direct:cancel:${id}`),
+    });
+  } catch (error) {
+    if (pendingDirectRequest?.id === id) pendingDirectRequest = undefined;
+    throw error;
+  }
 }
 
 bot.command('models', async (ctx) => {
@@ -871,7 +1034,7 @@ bot.callbackQuery(/^route:set:(free|paid)$/, async (ctx) => {
 bot.command('pause', async (ctx) => {
   paused = true;
   clearAutoInferenceTimer();
-  await ctx.reply('Paused. Inference requests are disabled.');
+  await ctx.reply('Automatic inference paused. No new scheduled run will start. A run already in progress will finish; manual /infer is available after it releases the transaction lock.');
 });
 
 bot.command('resume', async (ctx) => {
@@ -896,7 +1059,7 @@ bot.command('resume', async (ctx) => {
       autoStatus = ` Automatic inference could not resume: ${message(error)}`;
     }
   }
-  await ctx.reply(`Resumed. Inference requests are enabled on FLOP ${inferenceNetwork}.${autoStatus}`);
+  await ctx.reply(`Automatic inference resumed on FLOP ${inferenceNetwork}; manual /infer is available independently.${autoStatus}`);
   void armAutoInference();
 });
 
@@ -1469,16 +1632,11 @@ function recoveryResultText(result: RecoveryRunResult): string {
 }
 
 async function executeRecovery(chatId: number, channelIds: string[], approvedMultiplierRaw?: string): Promise<void> {
-  if (recoveryBusy || busy) {
-    await bot.api.sendMessage(chatId, 'FLOPPY is handling another paid or recovery transaction. Run /recover again shortly.');
-    return;
-  }
-  recoveryBusy = true;
   try {
-    const result = await withWalletTransactionLock(() => recoverExpiredTestnetChannels(
+    const result = await recoverExpiredTestnetChannels(
       channelIds,
       approvedMultiplierRaw === undefined ? undefined : BigInt(approvedMultiplierRaw),
-    ));
+    );
     for (const channel of result.channels.filter(({ status }) => status === 'recovered')) {
       await awardWorkerPoints(result.wallet, 'successful_refund', RECOVERY_ROLE, `Recovered ${channel.id} via ${channel.recoveryMethod ?? 'timeout'}.`);
     }
@@ -1505,8 +1663,6 @@ async function executeRecovery(chatId: number, channelIds: string[], approvedMul
     try { await awardWorkerPoints(await walletAddress(), 'failed_error', RECOVERY_ROLE, detail); } catch { /* Preserve the recovery error report if wallet lookup also fails. */ }
     console.error(`Testnet channel recovery failed: ${detail}`);
     await bot.api.sendMessage(chatId, `Testnet channel recovery failed: ${detail}`);
-  } finally {
-    recoveryBusy = false;
   }
 }
 
@@ -1606,8 +1762,9 @@ bot.command('infer', async (ctx) => {
   }
   if (!prompt) return ctx.reply('Usage: /infer <prompt>');
   if (prompt.length > 1500) return ctx.reply('Prompt is too long (limit: 1,500 characters).');
-  if (paused) return ctx.reply('FLOPPY is paused. Use /resume first.');
-  if (busy || recoveryBusy) return ctx.reply('FLOPPY is handling another paid or recovery transaction. Try again shortly.');
+  if (busy) return ctx.reply('An inference is already in progress. Try again when it finishes.');
+  if (pendingDirectRequest) return ctx.reply('A manual paid inference is awaiting spend confirmation. Confirm or cancel it before starting another request.');
+  if (pendingFeeOverride?.kind === 'direct') return ctx.reply('A manual paid inference is awaiting fee approval. Approve or cancel it before starting another request.');
 
   if (inferenceRoute === 'paid') {
     if (!(await hasKeystore())) {
@@ -1632,6 +1789,7 @@ bot.command('infer', async (ctx) => {
       }
       const id = randomUUID();
       pendingDirectRequest = { id, prompt, miner };
+      busy = false;
       return await ctx.reply(
         `Paid Testnet inference via signed offer. ${miner.source} selected ${miner.miner} (${miner.model}). FLOPPY verified a current signed offer and a fresh readiness proof for that miner before confirmation. ${paidSpendDescription(miner)} A refreshed network-fee estimate may increase the total cost by up to 0.5 FLOP; larger increases or an insufficient balance cancel without submission. A cooperative close can pay the full escrow. Confirm spend?`,
         { reply_markup: new InlineKeyboard().text('Confirm spend', `direct:confirm:${id}`).text('Cancel', `direct:cancel:${id}`) },
@@ -1688,21 +1846,40 @@ bot.callbackQuery(/^direct:confirm:(.+)$/, async (ctx) => {
     return ctx.answerCallbackQuery({ text: 'This paid request is no longer active.' });
   }
   pendingDirectRequest = undefined;
-  await ctx.answerCallbackQuery({ text: 'Checking live RPC health and fee multiplier.' });
-  await ctx.editMessageReplyMarkup();
+  try {
+    await ctx.answerCallbackQuery({ text: 'Checking live RPC health and fee multiplier.' });
+    await ctx.editMessageReplyMarkup();
+  } catch (error) {
+    busy = false;
+    return ctx.reply(`Could not continue the confirmation check; no inference transaction was submitted. Retry /infer. ${message(error)}`);
+  }
 
-  const current = await selectOfficialTestnetWssEndpoint();
+  let current: Awaited<ReturnType<typeof selectOfficialTestnetWssEndpoint>>;
+  try {
+    current = await selectOfficialTestnetWssEndpoint();
+  } catch (error) {
+    busy = false;
+    return ctx.reply(`Could not check live RPC fees; no inference transaction was submitted. You can retry /infer. ${message(error)}`);
+  }
   if (current.feeMultiplierRaw > FEE_SPIKE_APPROVAL_RAW) {
     if (current.feeMultiplierRaw > MAX_FEE_MULTIPLIER_RAW) {
       pendingDirectRequest = undefined;
       busy = false;
       return ctx.reply(`Paid inference cancelled before submission: ${formatFeeMultiplier(current.feeMultiplierRaw)} exceeds the 101x safety ceiling. No channel was opened and no FLOP was escrowed.`);
     }
-    return askFeeMultiplierOverride(ctx, {
-      kind: 'direct', chatId: ctx.chat!.id, request: pending,
-      endpoint: current.endpoint, multiplierRaw: current.feeMultiplierRaw.toString(),
-    });
+    try {
+      busy = false;
+      return await askFeeMultiplierOverride(ctx, {
+        kind: 'direct', chatId: ctx.chat!.id, request: pending,
+        endpoint: current.endpoint, multiplierRaw: current.feeMultiplierRaw.toString(),
+      });
+    } catch (error) {
+      pendingFeeOverride = undefined;
+      busy = false;
+      return ctx.reply(`Could not create the fee approval prompt; no inference transaction was submitted. Retry /infer. ${message(error)}`);
+    }
   }
+  busy = true;
   await runManualPaidInference(ctx, pending, current.endpoint);
 });
 
@@ -1715,13 +1892,13 @@ bot.callbackQuery(/^fee-override:(proceed|cancel):(.+)$/, async (ctx) => {
   if (action === 'cancel') {
     pendingFeeOverride = undefined;
     if (pending.kind === 'direct') busy = false;
-    else if (pending.kind === 'auto') {
+    if (pending.kind === 'auto') {
       const schedule = await getTodaySchedule();
       const job = schedule.jobs[pending.jobIndex];
       if (job?.status === 'pending') job.at = new Date(Date.now() + 5 * 60 * 1000).toISOString();
       await saveTodaySchedule(schedule);
       await armAutoInference();
-    } else if (pending.autoResume) {
+    } else if (pending.kind === 'faucet' && pending.autoResume) {
       const schedule = await getTodaySchedule();
       const job = schedule.jobs[pending.autoResume.jobIndex];
       if (job?.status === 'pending') job.at = new Date(Date.now() + 5 * 60 * 1000).toISOString();
@@ -1736,14 +1913,40 @@ bot.callbackQuery(/^fee-override:(proceed|cancel):(.+)$/, async (ctx) => {
     return ctx.reply('Cancelled and waiting for fee conditions to clear. No transaction was submitted and 0 FLOP was escrowed.');
   }
 
-  await ctx.answerCallbackQuery({ text: 'Rechecking current finalized RPC fee conditions.' });
-  const current = pending.kind === 'direct'
-    ? await selectOfficialTestnetWssEndpoint()
-    : await selectTestnetRpcEndpoint();
+  try {
+    await ctx.answerCallbackQuery({ text: 'Rechecking current finalized RPC fee conditions.' });
+  } catch (error) {
+    pendingFeeOverride = undefined;
+    if (pending.kind === 'direct') busy = false;
+    if (pending.kind === 'faucet') faucetBusy = false;
+    return ctx.reply(`Could not continue fee approval; no transaction was submitted. ${message(error)}`);
+  }
+  let current: Awaited<ReturnType<typeof selectTestnetRpcEndpoint>>;
+  try {
+    current = pending.kind === 'direct'
+      ? await selectOfficialTestnetWssEndpoint()
+      : await selectTestnetRpcEndpoint();
+  } catch (error) {
+    pendingFeeOverride = undefined;
+    if (pending.kind === 'direct') busy = false;
+    if (pending.kind === 'auto') {
+      try {
+        const schedule = await getTodaySchedule();
+        const job = schedule.jobs[pending.jobIndex];
+        if (job?.status === 'pending') job.at = new Date(Date.now() + 5 * 60_000).toISOString();
+        await saveTodaySchedule(schedule);
+        await armAutoInference();
+      } catch (scheduleError) {
+        console.error(`Could not reschedule automatic inference after fee recheck failed: ${message(scheduleError)}`);
+      }
+    } else faucetBusy = false;
+    await ctx.editMessageReplyMarkup().catch(() => undefined);
+    return ctx.reply(`Could not recheck live RPC fees; no transaction was submitted. Retry when the RPC is available. ${message(error)}`);
+  }
   const approvedRaw = BigInt(pending.multiplierRaw);
   if (current.feeMultiplierRaw > MAX_FEE_MULTIPLIER_RAW) {
     pendingFeeOverride = undefined;
-    busy = false;
+    if (pending.kind === 'direct') busy = false;
     await ctx.editMessageReplyMarkup();
     await ctx.reply(`Cancelled before submission: current fees ${formatFeeMultiplier(current.feeMultiplierRaw)} exceed the 101x safety ceiling. No channel was opened and no FLOP was escrowed.`);
     if (pending.kind === 'auto') {
@@ -1757,22 +1960,30 @@ bot.callbackQuery(/^fee-override:(proceed|cancel):(.+)$/, async (ctx) => {
   }
   if (current.feeMultiplierRaw > approvedRaw && pending.kind !== 'auto') {
     pendingFeeOverride = undefined;
-    await ctx.editMessageReplyMarkup();
-    return askFeeMultiplierOverride(ctx, {
-      ...pending,
-      id: randomUUID(),
-      endpoint: current.endpoint,
-      multiplierRaw: current.feeMultiplierRaw.toString(),
-    });
+    await ctx.editMessageReplyMarkup().catch(() => undefined);
+    try {
+      return await askFeeMultiplierOverride(ctx, {
+        ...pending,
+        id: randomUUID(),
+        endpoint: current.endpoint,
+        multiplierRaw: current.feeMultiplierRaw.toString(),
+      });
+    } catch (error) {
+      pendingFeeOverride = undefined;
+      if (pending.kind === 'direct') busy = false;
+      if (pending.kind === 'faucet') faucetBusy = false;
+      return ctx.reply(`Could not create an updated fee approval prompt; no transaction was submitted. ${message(error)}`);
+    }
   }
   pendingFeeOverride = undefined;
   await ctx.editMessageReplyMarkup();
   if (pending.kind === 'direct') {
+    busy = true;
     await runManualPaidInference(
       ctx,
       pending.request,
       current.endpoint,
-      current.feeMultiplierRaw > MAX_FEE_MULTIPLIER_RAW ? approvedRaw : undefined,
+      approvedRaw,
     );
     return;
   }
@@ -1852,22 +2063,97 @@ async function runManualPaidInference(
   let settleTx: string | undefined;
   try {
     scoringWallet = await walletAddress();
-    const refreshedMiner = await refreshManualMinerTerms(pending.miner, pending.prompt);
-    if (refreshedMiner.maxFlop !== pending.miner.maxFlop
-      || refreshedMiner.offerMinimumFlop !== pending.miner.offerMinimumFlop
-      || refreshedMiner.model !== pending.miner.model
-      || refreshedMiner.miner !== pending.miner.miner) {
-      await ctx.reply('The miner offer or escrow terms changed after confirmation. No transaction was submitted. Send /infer again to review the updated terms.');
+    let refreshedMiner: FeeQuotedTestnetMiner;
+    try {
+      refreshedMiner = await refreshManualMinerTerms(pending.miner, pending.prompt);
+    } catch (error) {
+      if (!isManualOfferDrift(error)) throw error;
+      try {
+        const updatedMiner = await selectFlopMeshTestnetMiner(
+          pending.miner.escrowCapFlop,
+          pending.prompt,
+          pending.miner.explicitEscrowCap,
+        );
+        await askManualSpendReconfirmation(
+          ctx,
+          pending.prompt,
+          updatedMiner,
+          'The confirmed miner offer changed or is no longer available. Review this updated signed-offer quote before submission.',
+        );
+      } catch (quoteError) {
+        if (quoteError === error) throw error;
+        await ctx.reply(`The confirmed miner offer changed and no transaction was submitted. FLOPPY could not obtain a replacement quote: ${message(quoteError)}`);
+      }
+      return;
+    }
+
+    const confirmedTotalRaw = flopToRaw(pending.miner.maxFlop) + BigInt(pending.miner.estimatedOpenFeeRaw);
+    const increaseLimitRaw = (confirmedTotalRaw * manualOfferIncreaseTolerancePercent + 99n) / 100n;
+    const refreshedTotalRaw = flopToRaw(refreshedMiner.maxFlop) + BigInt(refreshedMiner.estimatedOpenFeeRaw);
+    const increaseRaw = refreshedTotalRaw > confirmedTotalRaw ? refreshedTotalRaw - confirmedTotalRaw : 0n;
+    const sameMinerIdentity = refreshedMiner.miner === pending.miner.miner
+      && refreshedMiner.endpoint === pending.miner.endpoint
+      && refreshedMiner.model === pending.miner.model
+      && refreshedMiner.modelHash?.toLowerCase() === pending.miner.modelHash?.toLowerCase();
+    const refreshedBalance = await paidInferenceBalance(refreshedMiner);
+    if (refreshedBalance.freeRaw < refreshedBalance.requiredRaw) {
+      await ctx.reply(insufficientPaidBalanceMessage(
+        refreshedBalance.freeRaw,
+        refreshedBalance.requiredRaw,
+        refreshedMiner,
+        BigInt(refreshedMiner.estimatedOpenFeeRaw),
+      ));
+      return;
+    }
+    if (!sameMinerIdentity || increaseRaw > increaseLimitRaw) {
+      const reason = !sameMinerIdentity
+        ? 'The miner endpoint, model, or agent changed after confirmation.'
+        : `The updated escrow and fee quote increased by ${rawToFlop(increaseRaw)}, above the allowed ${config.FLOP_MANUAL_OFFER_INCREASE_TOLERANCE_PERCENT}% tolerance.`;
+      await askManualSpendReconfirmation(ctx, pending.prompt, refreshedMiner, `${reason} No transaction was submitted.`);
       return;
     }
     pending = { ...pending, miner: refreshedMiner };
-    const feeEstimateRaw = await quoteDirectMinerOpenFee(pending.miner, rpcEndpoint);
-    const confirmedFeeRaw = BigInt(pending.miner.estimatedOpenFeeRaw);
-    if (feeEstimateRaw > confirmedFeeRaw + paidFeeIncreaseToleranceRaw) {
-      const increaseRaw = feeEstimateRaw - confirmedFeeRaw;
-      await ctx.reply(`The live network-fee estimate increased by ${rawToFlop(increaseRaw)} FLOP (from ${rawToFlop(confirmedFeeRaw)} to ${rawToFlop(feeEstimateRaw)}), above the 0.5 FLOP tolerance. No transaction was submitted. Send /infer again to review the updated spend estimate.`);
+    let feeEstimateRaw: bigint;
+    try {
+      feeEstimateRaw = await quoteDirectMinerOpenFee(pending.miner, rpcEndpoint);
+    } catch (error) {
+      if (!isManualOfferDrift(error)) throw error;
+      const updatedMiner = await selectFlopMeshTestnetMiner(
+        pending.miner.escrowCapFlop,
+        pending.prompt,
+        pending.miner.explicitEscrowCap,
+      );
+      await askManualSpendReconfirmation(
+        ctx,
+        pending.prompt,
+        updatedMiner,
+        'The signed offer changed during its final fee check. Review this updated quote before submission.',
+      );
       return;
     }
+    const minerWithLiveFee = { ...pending.miner, estimatedOpenFeeRaw: feeEstimateRaw.toString() };
+    const liveFeeTotalRaw = flopToRaw(minerWithLiveFee.maxFlop) + feeEstimateRaw;
+    const liveFeeBalance = await paidInferenceBalance(minerWithLiveFee);
+    if (liveFeeBalance.freeRaw < liveFeeBalance.requiredRaw) {
+      await ctx.reply(insufficientPaidBalanceMessage(
+        liveFeeBalance.freeRaw,
+        liveFeeBalance.requiredRaw,
+        minerWithLiveFee,
+        feeEstimateRaw,
+      ));
+      return;
+    }
+    if (liveFeeTotalRaw > confirmedTotalRaw + increaseLimitRaw) {
+      const increaseRaw = liveFeeTotalRaw > confirmedTotalRaw ? liveFeeTotalRaw - confirmedTotalRaw : 0n;
+      await askManualSpendReconfirmation(
+        ctx,
+        pending.prompt,
+        minerWithLiveFee,
+        `The live escrow and fee total changed by ${rawToFlop(increaseRaw)} FLOP. No transaction was submitted; this is above the allowed ${config.FLOP_MANUAL_OFFER_INCREASE_TOLERANCE_PERCENT}% tolerance.`,
+      );
+      return;
+    }
+    pending = { ...pending, miner: minerWithLiveFee };
     const miner = { ...pending.miner, estimatedOpenFeeRaw: feeEstimateRaw.toString() };
     const { freeRaw, requiredRaw } = await paidInferenceBalance(miner);
     if (freeRaw < requiredRaw) {
@@ -1883,7 +2169,7 @@ async function runManualPaidInference(
     }
     activityId = await recordInferenceStarted('paid-offer', miner.model);
     await ctx.reply(`Submitting once to the selected Testnet miner ${miner.miner} via signed offer. ${paidSpendDescription(miner)}`);
-    const result = await withWalletTransactionLock(() => runDirectMinerInference(pending.prompt, miner, rpcEndpoint, feeOverrideRaw));
+    const result = await runDirectMinerInference(pending.prompt, miner, rpcEndpoint, feeOverrideRaw);
     channel = result.channel;
     settleTx = result.settle_tx;
     outcome = result.settle_tx ? 'settled' : 'pending';
@@ -1897,6 +2183,11 @@ async function runManualPaidInference(
     await ctx.reply(`Paid Testnet inference${outcome === 'settled' ? ' (settlement reported)' : ' (settlement pending)'}:\n${(result.reply ?? 'The CLI returned no reply text.').slice(0, 2500)}\n\n${details}`);
   } catch (error) {
     failure = message(error);
+    const timeoutChannel = failure.match(/\bchannel\b\s*:?\s*(0x[0-9a-f]{64})/i)?.[1];
+    if (error && typeof error === 'object' && Reflect.get(error, 'code') === 'DIRECT_INFERENCE_TIMEOUT') {
+      if (timeoutChannel) channel = timeoutChannel;
+      outcome = timeoutChannel ? 'pending' : 'failed';
+    }
     if (!(error instanceof FeeMultiplierSpikeError)) {
       if (scoringWallet) await awardWorkerPoints(scoringWallet, /duplicate|already exists/i.test(failure) ? 'duplicate_channel' : 'failed_error', INFERENCE_ROLE, failure);
     }
@@ -1906,10 +2197,15 @@ async function runManualPaidInference(
         await ctx.reply(`Paid inference cancelled before submission: fees reached ${formatFeeMultiplier(error.multiplierRaw)}, above the 101x safety ceiling. No channel was opened and no FLOP was escrowed.`);
         return;
       }
-      await askFeeMultiplierOverride(ctx, {
-        kind: 'direct', chatId: ctx.chat.id, request: pending,
-        endpoint: error.endpoint, multiplierRaw: error.multiplierRaw.toString(),
-      });
+      try {
+        await askFeeMultiplierOverride(ctx, {
+          kind: 'direct', chatId: ctx.chat.id, request: pending,
+          endpoint: error.endpoint, multiplierRaw: error.multiplierRaw.toString(),
+        });
+      } catch (approvalError) {
+        pendingFeeOverride = undefined;
+        await ctx.reply(`Could not create the fee approval prompt; no transaction was submitted. ${message(approvalError)}`);
+      }
       return;
     }
     if (/\bchannel\b\s*:?\s*0x[0-9a-f]{16,}/i.test(failure)
@@ -1927,7 +2223,7 @@ async function runManualPaidInference(
         console.error('Could not persist direct inference stats:', message(error));
       }
     }
-    if (pendingFeeOverride?.kind !== 'direct') busy = false;
+    busy = false;
   }
 }
 
